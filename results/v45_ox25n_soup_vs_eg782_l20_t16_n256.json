@@ -1,0 +1,132 @@
+{
+  "tag": "v45_ox25n_soup_vs_eg782_l20_t16_n256",
+  "timestamp": "2026-12-27 21:03:48",
+  "config": {
+    "gpu_bin": "src/v9/run_aoi64_v17.sh",
+    "model": "weights/v25n_swar16_v16_v37_soup_q115.bin",
+    "scheme": "B",
+    "batch": 176,
+    "no_solver": false,
+    "solver_depth": 21,
+    "eg_threads": 16,
+    "games_per_level": 256,
+    "safety_factor": 1.01,
+    "gpu_env": {
+      "AOI64_BIN": "bin/engine_aoi64_v9",
+      "OTHELLO_TB_THREADS": "16",
+      "OTHELLO_TB_SPIN_WAIT": "1",
+      "OTHELLO_TB_ZEROCOPY": "0",
+      "OTHELLO_TB_WDL_BACKUP": "0",
+      "OTHELLO_TB_DUAL_TREE": "0",
+      "OTHELLO_TB_PREFETCH_B": "384",
+      "OTHELLO_TB_PREF_DEEP": "1",
+      "OTHELLO_TB_GPU_WAKEUP": "1",
+      "OTHELLO_TB_FAST_MCTS": "3",
+      "OTHELLO_TB_SEL_THREADS": "0",
+      "OTHELLO_TB_TTA_ROOT": "1",
+      "OTHELLO_TB_NH_SEED": "0",
+      "OTHELLO_TB_RSH_K": "0",
+      "OTHELLO_TB_SMAB_D": "0",
+      "OTHELLO_TB_V9_TERM": "0",
+      "OTHELLO_TB_WIN_W": "0.38",
+      "OTHELLO_TB_ALPHA_MM": "0.50",
+      "OTHELLO_TB_ROOT_MM": "0.45",
+      "OTHELLO_TB_ROOT_MINV": "0.30",
+      "OTHELLO_TB_MM_RAMP": "32",
+      "OTHELLO_TB_MM_MINV": "2",
+      "OTHELLO_TB_MM_DAMP": "1.00",
+      "OTHELLO_TB_POLTEMP": "1.25",
+      "OTHELLO_TB_DYN_CLOCK": "1",
+      "OTHELLO_TB_V17_CLOCK": "6",
+      "OTHELLO_TB_VAL_TEMP": "9.5",
+      "OTHELLO_TB_DRAW_CONTEMPT": "0.025",
+      "OTHELLO_TB_V24_CLOCK": "0",
+      "OTHELLO_TB_FORK_SOLVE_EMP": "0",
+      "OTHELLO_TB_LEAF_QUIESCE": "0",
+      "OTHELLO_TB_MPC_LVL": "2",
+      "OTHELLO_TB_MPC_LVL2_MIN_EMP": "27",
+      "OTHELLO_TB_HETERO_HI": "0",
+      "OTHELLO_TB_MPC_Z3": "2.22",
+      "OTHELLO_TB_HETERO_TT_FB": "1",
+      "OTHELLO_TB_TT_SEED_MCTS": "8",
+      "OTHELLO_TB_OLS5_LO": "2.54823,1.90741,1.29779,0.94343,3.97693,0.16626,0.73434,0.61056,-0.79660,0.66740,1.81586,-1.16904",
+      "OTHELLO_TB_OLS5_HI": "6.35327,6.40540,2.44691,3.72562,3.51782,-0.06646,0.97754,1.33950,-0.92277,-0.50071,1.80541,-3.08901",
+      "OTHELLO_TB_MID_BOOST": "1.36",
+      "OTHELLO_TB_MPC_DEPTH": "28"
+    },
+    "extra_args": []
+  },
+  "audit": {
+    "model_path": "weights/v25n_swar16_v16_v37_soup_q115.bin",
+    "size_bytes": 65104,
+    "size_kb": 63.578,
+    "budget_bytes": 65331,
+    "budget_kb": 63.8,
+    "within_sram_budget": true,
+    "num_int16_slots": 32552,
+    "nonzero_fraction": 0.9962,
+    "max_abs_i16": 32767,
+    "mean_abs_q115": 0.1634,
+    "rms_q115": 0.23806,
+    "sha256": "ea63ebf382ae24626b14a736ed8aa41a6043e5814b602dfece8c365f574497e2",
+    "audit_passed": true
+  },
+  "levels": [
+    {
+      "level": 20,
+      "eg_threads": 16,
+      "n_games": 256,
+      "wins": 113,
+      "draws": 64,
+      "losses": 79,
+      "score": 0.56641,
+      "score_pct": 56.64,
+      "wilson_95_lo_pct": 50.52,
+      "wilson_95_hi_pct": 62.57,
+      "mean_disc_diff": -0.492,
+      "se_disc_diff": 0.392,
+      "illegal_moves": 0,
+      "mean_gpu_game_ms": 1421.85,
+      "mean_eg_game_ms": 1517.36,
+      "max_gpu_game_ms": 1832.93,
+      "total_gpu_s": 363.99,
+      "total_eg_s": 388.44,
+      "gpu_to_eg_clock_ratio": 0.9371,
+      "strict_equal_clock_pass": true,
+      "mean_gpu_nodes_per_move": 6397119.9,
+      "phase_summary": {
+        "open_47+": {
+          "moves": 768,
+          "mean_ms": 67.58,
+          "mean_nodes": 109310.8,
+          "knps": 1617.5
+        },
+        "mid_23_46": {
+          "moves": 3072,
+          "mean_ms": 100.478,
+          "mean_nodes": 13187693.9,
+          "knps": 131249.4
+        },
+        "end_1_22": {
+          "moves": 2813,
+          "mean_ms": 1.217,
+          "mean_nodes": 698006.5,
+          "knps": 573643.6
+        }
+      },
+      "level_wall_s": 761.8,
+      "ax5_prof": {
+        "raw": "[AX5_PROF] mv=2411 n/mv=4376896 knps=40822.2 B_real=104.6 B_pref=128.5 CacheHit=41.0% dups=8.9% PV_d=36.81 Leaf_d=23.14 T_coll=65.1us(sel=43.9/drn=16.6/prf=4.6) T_wait=55.7us(sub=6.8) T_fin=24.0us(prep=7.7/ins=16.3)",
+        "pv_d": 36.81,
+        "leaf_d": 23.14,
+        "knps": 40822.2,
+        "cache_hit_pct": 41.0,
+        "dups_pct": 8.9
+      },
+      "h144_line": "Level 20 [v45_ox25n_soup_vs_eg782_l20_t16_n256]: Clock=93.7% (1421.8 vs 1517.4ms) | W/D/L=113/64/79 | Score=56.64% [50.52%, 62.57%] | ImpliedElo=+46.4 | Diff=-0.49\u00b10.39 d | Depth=PV_d:36.81/Leaf_d:23.14 plies | Overall=116.93 M n/s / Midgame=131.25 M n/s | illegal=0"
+    }
+  ],
+  "h144_lines": [
+    "Level 20 [v45_ox25n_soup_vs_eg782_l20_t16_n256]: Clock=93.7% (1421.8 vs 1517.4ms) | W/D/L=113/64/79 | Score=56.64% [50.52%, 62.57%] | ImpliedElo=+46.4 | Diff=-0.49\u00b10.39 d | Depth=PV_d:36.81/Leaf_d:23.14 plies | Overall=116.93 M n/s / Midgame=131.25 M n/s | illegal=0"
+  ]
+}

@@ -1,0 +1,27 @@
+HIPCC      ?= hipcc
+CXX        ?= g++
+GPU_ARCH   ?= gfx1201
+HIP_FLAGS  := -O3 -std=c++20 --offload-arch=$(GPU_ARCH) -march=native -mbmi2 -Isrc/v9
+
+.PHONY: all engine parity swar-lib check clean
+
+all: engine parity swar-lib
+
+bin:
+	@mkdir -p bin
+
+engine: bin
+	$(HIPCC) $(HIP_FLAGS) -fopenmp -x hip src/v9/engine_aoi64_v9.cpp -o bin/engine_aoi64_v9
+
+parity: bin
+	$(HIPCC) $(HIP_FLAGS) src/v9/verify_v25_parity.hip -o bin/verify_v25_parity
+
+swar-lib: bin
+	$(CXX) -O3 -std=c++20 -march=native -mbmi2 -fopenmp -fPIC -shared -Isrc/v9 -x c++ - \
+	  -o bin/libswar_feats_v25.so <<< '#include "swar_feats_v25.hpp"'
+
+check: engine
+	OMP_NUM_THREADS=1 ./bin/engine_aoi64_v9 --model weights/v25n_swar16_v16_v37_soup_q115.bin --cpu-check
+
+clean:
+	rm -rf bin

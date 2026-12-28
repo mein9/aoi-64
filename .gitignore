@@ -1,0 +1,18 @@
+# Build artifacts
+bin/
+*.o
+*.so
+*.out
+*.hsaco
+
+# Datasets, checkpoints & temporary logs
+data/
+external/
+*.pt
+*.npz
+*.v6train
+*.log
+__pycache__/
+*.pyc
+.venv/
+assets/aoi64_v45_scorecard.html

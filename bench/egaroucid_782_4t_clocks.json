@@ -1,0 +1,24 @@
+{
+  "16": {
+    "level": 16,
+    "threads": 4,
+    "n_sides_measured": 8,
+    "mean_game_ms": 397.041,
+    "median_game_ms": 335.443,
+    "min_game_ms": 144.901,
+    "max_game_ms": 1121.741,
+    "mean_move_ms": 15.271,
+    "mean_moves_per_side": 26
+  },
+  "20": {
+    "level": 20,
+    "threads": 4,
+    "n_sides_measured": 8,
+    "mean_game_ms": 939.216,
+    "median_game_ms": 771.965,
+    "min_game_ms": 294.787,
+    "max_game_ms": 2233.385,
+    "mean_move_ms": 36.124,
+    "mean_moves_per_side": 26
+  }
+}

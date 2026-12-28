@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""
+Aoi-64 V20-5Fam-Pol ("OX20") Trainer & Exact Q1.15 Binary Exporter.
+
+Fastest, Sharpest MCTS + 16T Solver Champion Architecture (<= 1.00x V7-G2 speed!):
+  - STRICT <= 65,331 B (exact 64,832 B = 63.312 KB, 16B aligned, 70/80 scales, 0 VGPR spills!)
+  - 5-Family 22-Instance Pattern Table (C24, Edge, Row2, Diag8, Diag7 = 17.52 KB, 1-Wave pass!)
+      * IDENTICAL OFF_PAT_*/SC_PAT_* to OX19 -> plug-and-play CpuPatternOrdererAoi64P5!
+  - 4 UNTIED C=32 Diag-Axial Blocks: PW_HS = {64, 48, 48, 48} (208 total PW, -28% vs V7-G2!)
+      * 4-Axis Pure-DPP Diagonal Axial Mixing (row + col + diag1 + diag2 + global)
+      * Phase-Conditioned Mid-Trunk D4-Orbit PE (mid_pos_b[2, 10, 32]) fused after Tick 1
+      * Rank-4 Bounded SE-FiLM (se_r=4, 0.5*tanh) on deep Ticks 2 & 3
+  - Compact Fast 1-WMMA-Tile Policy Head (POL_H = 16, exact V7-G2 multiplicative motif selector!)
+  - Upgraded 6-Phase-Bucket Full-Wave32 Value+Win Head (VAL_H = 32, VAL_IN = 129, 64.0*tanh!)
+  - Clean MCTS Recipe: v9_train.v6train + 104K novel 0-overlap l=14/l=12 corpus_v19_l16_mid.bin
+      (NO noisy d10 v9_offpol_children.bin!), eg_weight=0.14, end_downw=0.75 for sharp 5-Fam OLS,
+      strict emp >= 23 checkpoint selection (MID23 + LA23 + Win23 + T1_23 + SoftQ500)!
+"""
+
+import argparse
+import copy
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+sys.path.insert(0, "bench")
+sys.path.insert(0, "src")
+sys.path.insert(0, "src/v2")
+sys.path.insert(0, "src/v3")
+sys.path.insert(0, "src/v4")
+sys.path.insert(0, "src/v5")
+sys.path.insert(0, "src/v6")
+sys.path.insert(0, "src/v9")
+
+from train_v2 import load_corpus, quantize_tensor_q115, build_exact_canon_tables
+from train_v3 import build_d4_orbit_map, build_edge_mask, build_extra_global_masks, phase_buckets_4
+from train_v4 import prep_gpu_v4
+from train_h13 import apply_d4, invert_d4_pol
+from train_h21_softq import VAL500_NPZ
+from screen_v7g_vs_v7b import (
+    load_v6train, q115_ste_soft, _as_qat_tensor,
+    REC_IS_D10, REC_IS_D9, REC_IS_DEEP, REC_EG_OK,
+)
+from train_v17_export import build_d43_diag_adj_matrices, V17AxialDiagBlock
+from train_v19_vonly_export import PAT8_SQS_18, PAT7_SQS_4, phase_buckets_6_torch, fit_ols_v19
+
+MAGIC_AOI64_V20 = 0x3032584F  # "OX20"
+VER_AOI64_V20   = 20
+
+
+class Aoi64V20Pol(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.C = 32
+        self.PW_HS = (64, 48, 48, 48)
+        self.N_UNIQ = 4
+        self.N_TICKS = 4
+        self.POL_H = 16
+        self.N_PB = 6
+        self.VAL_H = 32
+        self.PAT_FAMS = 5
+        self.VAL_IN = 3 * self.C + 33  # 129
+        self.ORBITS = 10
+        self.G_CTX = 6
+        self.SE_R = 4
+        self.N_SE = 2  # Ticks 2 & 3
+        self.HDR_I16 = 104
+
+        # 5-Family Pattern Tables (IDENTICAL offsets/scales to OX19!)
+        self.pat_c24  = nn.Parameter(torch.randn(3280) * 0.02)
+        self.pat_edge = nn.Parameter(torch.randn(1640) * 0.02)
+        self.pat_row2 = nn.Parameter(torch.randn(1640) * 0.02)
+        self.pat_d8   = nn.Parameter(torch.randn(1640) * 0.02)
+        self.pat_d7   = nn.Parameter(torch.randn(560)  * 0.02)
+
+        # Stem (16 -> 32)
+        self.stem_w     = nn.Parameter(torch.randn(self.C, 16) * math.sqrt(2.0 / 16))
+        self.stem_pat_g = nn.Parameter(torch.randn(self.C) * 0.1)
+        self.stem_pos_b = nn.Parameter(torch.zeros(self.ORBITS, self.C))
+        self.stem_ph_w  = nn.Parameter(torch.zeros(2, self.C))
+
+        # Global Context Bus: aux32 -> g_ctx[6]
+        self.glob_w     = nn.Parameter(torch.randn(self.G_CTX, 32) * math.sqrt(2.0 / 32))
+
+        # Per-Tick Specialization (4 ticks) + Mid-Trunk PE (after tick 1)
+        self.tick_rms_g = nn.Parameter(torch.ones(self.N_TICKS, self.C))
+        self.tick_g     = nn.Parameter(torch.zeros(self.N_TICKS, self.C))
+        self.tick_b     = nn.Parameter(torch.zeros(self.N_TICKS, self.C))
+        self.mid_pos_b  = nn.Parameter(torch.zeros(2, self.ORBITS, self.C))
+
+        # 4 Untied C=32 Diag-Axial Blocks: [64, 48, 48, 48] (208 total PW!)
+        self.blocks = nn.ModuleList([V17AxialDiagBlock(self.C, pw, la_dk=0) for pw in self.PW_HS])
+
+        # 2 Rank-4 Bounded SE-FiLM Modules (Deep Ticks 2 & 3)
+        self.se_w1 = nn.ParameterList([
+            nn.Parameter(torch.randn(self.SE_R, self.C + 8) * math.sqrt(2.0 / (self.C + 8)))
+            for _ in range(self.N_SE)
+        ])
+        self.se_w2 = nn.ParameterList([
+            nn.Parameter(torch.zeros(self.C, self.SE_R))
+            for _ in range(self.N_SE)
+        ])
+        self.final_rms_g = nn.Parameter(torch.ones(self.C))
+
+        # Compact Fast 1-WMMA-Tile Policy Head (POL_H = 16, exact V7-G2 formula!)
+        self.pol_w1      = nn.Parameter(torch.randn(self.POL_H, self.C) * math.sqrt(2.0 / self.C))
+        self.pol_pos_b1  = nn.Parameter(torch.zeros(2, self.ORBITS, self.POL_H))
+        self.pol_ph_w1   = nn.Parameter(torch.zeros(2, self.POL_H))
+        self.pol_film_g1 = nn.Parameter(torch.zeros(2, self.POL_H))
+        self.pol_xm_w1   = nn.Parameter(torch.randn(2, self.C) * math.sqrt(2.0 / self.C))
+        self.pol_ctx_w2  = nn.Parameter(torch.zeros(self.POL_H, 8))
+        self.pol_w2      = nn.Parameter(torch.randn(4, self.POL_H) * math.sqrt(1.0 / self.POL_H))
+        self.pol_b2      = nn.Parameter(torch.zeros(4))
+
+        # Upgraded 6-Phase-Bucket Full-Wave32 Value + Win Head (VAL_H = 32, VAL_IN = 129, 64*tanh!)
+        self.val_skip = nn.Parameter(torch.zeros(self.N_PB, self.PAT_FAMS))
+        self.val_w1   = nn.Parameter(torch.randn(self.VAL_H, self.VAL_IN) * math.sqrt(2.0 / self.VAL_IN))
+        self.val_b1   = nn.Parameter(torch.zeros(self.VAL_H))
+        self.val_w2   = nn.Parameter(torch.randn(self.N_PB, self.VAL_H) * math.sqrt(1.0 / self.VAL_H) * 0.5)
+        self.val_b2   = nn.Parameter(torch.zeros(self.N_PB))
+        self.win_w2   = nn.Parameter(torch.randn(self.N_PB, self.VAL_H) * math.sqrt(1.0 / self.VAL_H) * 0.5)
+        self.win_b2   = nn.Parameter(torch.zeros(self.N_PB))
+
+        # Train-Time ONLY Auxiliary 2-Bucket 5-Family Endgame OLS Head
+        self.aux_eg_lo = nn.Parameter(torch.zeros(12))
+        self.aux_eg_hi = nn.Parameter(torch.zeros(12))
+
+        (lc, sc), (lp8, sp8), (lp7, sp7) = build_exact_canon_tables()
+        self.register_buffer("lut_c24", torch.from_numpy(lc));  self.register_buffer("sgn_c24", torch.from_numpy(sc))
+        self.register_buffer("lut_p8",  torch.from_numpy(lp8)); self.register_buffer("sgn_p8",  torch.from_numpy(sp8))
+        self.register_buffer("lut_p7",  torch.from_numpy(lp7)); self.register_buffer("sgn_p7",  torch.from_numpy(sp7))
+        self.register_buffer("pat8_sqs", torch.tensor(PAT8_SQS_18, dtype=torch.long))
+        self.register_buffer("pat7_sqs", torch.tensor(PAT7_SQS_4,  dtype=torch.long))
+        p8 = [3 ** (7 - k) for k in range(8)]
+        p7 = [3 ** (6 - k) for k in range(7)]
+        self.register_buffer("pat8_pows", torch.tensor([p8] * 18, dtype=torch.long))
+        self.register_buffer("pat7_pows", torch.tensor([p7] * 4,  dtype=torch.long))
+        self.register_buffer("sq_q", torch.tensor([((sq // 8 >= 4) * 2 + (sq % 8 >= 4)) for sq in range(64)], dtype=torch.long))
+        self.register_buffer("orbit_map64", build_d4_orbit_map().reshape(64))
+        self.register_buffer("edge_mask64", build_edge_mask().reshape(1, 64, 1))
+        self.register_buffer("M4_flat", build_d43_diag_adj_matrices())
+
+    def export_tensor_list(self):
+        ts = [
+            self.pat_c24, self.pat_edge, self.pat_row2, self.pat_d8, self.pat_d7,
+            self.stem_w, self.stem_pat_g, self.stem_pos_b, self.stem_ph_w,
+            self.glob_w,
+            self.tick_rms_g, self.tick_g, self.tick_b, self.mid_pos_b,
+        ]
+        for blk in self.blocks:
+            ts.extend(blk.export_tensors())
+        for s in range(self.N_SE):
+            ts.extend([self.se_w1[s], self.se_w2[s]])
+        ts.extend([
+            self.final_rms_g,
+            self.pol_w1, self.pol_pos_b1, self.pol_ph_w1, self.pol_film_g1,
+            self.pol_xm_w1, self.pol_ctx_w2, self.pol_w2, self.pol_b2,
+            self.val_skip, self.val_w1, self.val_b1,
+            self.val_w2, self.val_b2, self.win_w2, self.win_b2,
+        ])
+        return ts
+
+    def q115_byte_size(self):
+        ts = self.export_tensor_list()
+        raw_i16 = self.HDR_I16 + sum(t.numel() for t in ts)
+        tot_i16 = ((raw_i16 + 7) // 8) * 8
+        return tot_i16 * 2, len(ts), raw_i16
+
+    def compute_pat_sums(self, planes14: torch.Tensor, qt: torch.Tensor):
+        B = planes14.shape[0]; dev = planes14.device
+        trits = planes14[:, 0].reshape(B, 64).long() + 2 * planes14[:, 1].reshape(B, 64).long()
+        raw8 = (trits[:, self.pat8_sqs] * self.pat8_pows.unsqueeze(0)).sum(dim=-1)
+        raw7 = (trits[:, self.pat7_sqs] * self.pat7_pows.unsqueeze(0)).sum(dim=-1)
+        z1 = torch.zeros(1, device=dev, dtype=planes14.dtype)
+        def lk1(tbl, lut, sgn, r):
+            return torch.cat([z1, q115_ste_soft(tbl, qt)])[lut[r]] * sgn[r]
+        v_c24  = lk1(self.pat_c24,  self.lut_c24, self.sgn_c24, raw8[:, 0:8])
+        v_edge = lk1(self.pat_edge, self.lut_p8,  self.sgn_p8,  raw8[:, 8:12])
+        v_row2 = lk1(self.pat_row2, self.lut_p8,  self.sgn_p8,  raw8[:, 12:16])
+        v_d8   = lk1(self.pat_d8,   self.lut_p8,  self.sgn_p8,  raw8[:, 16:18])
+        v_d7   = lk1(self.pat_d7,   self.lut_p7,  self.sgn_p7,  raw7[:, 0:4])
+        q24_h, q24_v = v_c24[:, 0:4], v_c24[:, 4:8]
+        q24_sum = q24_h + q24_v
+        q24_max = torch.maximum(q24_h, q24_v)
+        p_sums = torch.stack([
+            q24_sum.sum(1), v_edge.sum(1), v_row2.sum(1), v_d8.sum(1), v_d7.sum(1)
+        ], dim=1)
+        return p_sums, q24_sum, q24_max
+
+    def forward(self, planes14: torch.Tensor, glob24: torch.Tensor, empties: torch.Tensor, qat=False):
+        B = planes14.shape[0]; C = self.C
+        qt = _as_qat_tensor(qat, planes14.device)
+        p_sums, q_ch14, q_ch15 = self.compute_pat_sums(planes14, qt)
+        pat_tot = p_sums.sum(dim=1)
+        ph = glob24[:, 1]
+        ph2 = ph * ph
+
+        c24s_max = q_ch14.amax(dim=1, keepdim=True)
+        c24s_min = q_ch14.amin(dim=1, keepdim=True)
+        c24m_max = q_ch15.amax(dim=1, keepdim=True)
+        c24m_min = q_ch15.amin(dim=1, keepdim=True)
+
+        aux32 = torch.cat([glob24, p_sums, c24s_max, c24s_min, ph2.unsqueeze(1)], dim=1)
+        g_ctx = torch.tanh(F.linear(aux32, q115_ste_soft(self.glob_w, qt)))
+
+        pl16_cl = torch.cat([
+            planes14[:, :8].reshape(B, 8, 64),
+            planes14[:, 8:9].reshape(B, 1, 64)   * (1.0 / 16.0),
+            planes14[:, 9:10].reshape(B, 1, 64)  * (1.0 / 8.0),
+            planes14[:, 10:11].reshape(B, 1, 64) * (1.0 / 16.0),
+            planes14[:, 11:12].reshape(B, 1, 64) * (1.0 / 8.0),
+            planes14[:, 12:13].reshape(B, 1, 64) * (1.0 / 8.0),
+            planes14[:, 13:14].reshape(B, 1, 64) * (1.0 / 8.0),
+            q_ch14[:, self.sq_q].unsqueeze(1),
+            q_ch15[:, self.sq_q].unsqueeze(1),
+        ], dim=1).permute(0, 2, 1)
+
+        x = F.linear(pl16_cl, q115_ste_soft(self.stem_w, qt))
+        x = x + pat_tot.view(B, 1, 1) * q115_ste_soft(self.stem_pat_g, qt).view(1, 1, C)
+        x = x + q115_ste_soft(self.stem_pos_b, qt)[self.orbit_map64].unsqueeze(0)
+        sph = q115_ste_soft(self.stem_ph_w, qt)
+        x = x + (ph.unsqueeze(1) * sph[0] + ph2.unsqueeze(1) * sph[1]).view(B, 1, C)
+        x = F.hardswish(x)
+
+        mpb = q115_ste_soft(self.mid_pos_b, qt)
+        for t_idx in range(self.N_TICKS):
+            se1 = self.se_w1[t_idx - 2] if t_idx >= 2 else None
+            se2 = self.se_w2[t_idx - 2] if t_idx >= 2 else None
+            x = self.blocks[t_idx](
+                x, ph, ph2, self.M4_flat, g_ctx,
+                self.tick_rms_g[t_idx], self.tick_g[t_idx], self.tick_b[t_idx],
+                se1, se2, qt
+            )
+            if t_idx == 1:
+                x = x + mpb[0][self.orbit_map64].unsqueeze(0) + ph.view(B, 1, 1) * mpb[1][self.orbit_map64].unsqueeze(0)
+
+        inv_f = torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + 1e-5)
+        xf = x * inv_f * q115_ste_soft(self.final_rms_g, qt).view(1, 1, C)
+
+        xm  = xf.mean(dim=1)
+        xem = (xf * self.edge_mask64).sum(dim=1) * (1.0 / 28.0)
+        xmx = xf.amax(dim=1)
+
+        # Compact Fast 1-WMMA-Tile Policy Head (POL_H = 16)
+        pb4 = phase_buckets_4(empties)
+        w_early = (pb4[:, 0] + pb4[:, 1]).view(B, 1, 1)
+        w_late  = (pb4[:, 2] + pb4[:, 3]).view(B, 1, 1)
+        p1 = F.linear(xf, q115_ste_soft(self.pol_w1, qt))
+        pfg = q115_ste_soft(self.pol_film_g1, qt)
+        pph = q115_ste_soft(self.pol_ph_w1, qt)
+        ppb = q115_ste_soft(self.pol_pos_b1, qt)
+        gp = (1.0 + ph.unsqueeze(1) * pfg[0] + ph2.unsqueeze(1) * pfg[1]).unsqueeze(1)
+        bp = (ph.unsqueeze(1) * pph[0] + ph2.unsqueeze(1) * pph[1]).unsqueeze(1)
+        bp = bp + w_early * ppb[0][self.orbit_map64].unsqueeze(0) + w_late * ppb[1][self.orbit_map64].unsqueeze(0)
+        phid = F.hardswish(p1 * gp + bp)
+
+        s_pol = torch.tanh(F.linear(xm, q115_ste_soft(self.pol_xm_w1, qt)))
+        pw2_eff = torch.matmul(pb4, q115_ste_soft(self.pol_w2, qt)) + F.linear(
+            torch.cat([s_pol, g_ctx], dim=1), q115_ste_soft(self.pol_ctx_w2, qt)
+        )
+        pb2_eff = (pb4 * q115_ste_soft(self.pol_b2, qt).unsqueeze(0)).sum(dim=1, keepdim=True)
+        pol_logits = (phid * pw2_eff.unsqueeze(1)).sum(dim=-1) + pb2_eff
+
+        # Upgraded 6-Phase-Bucket Full-Wave32 Value + Win Head
+        pb6 = phase_buckets_6_torch(empties)
+        gl33 = torch.cat([glob24, p_sums, c24s_max, c24s_min, c24m_max, c24m_min], dim=1)
+        vin = torch.cat([xm, xem, xmx, gl33], dim=1)
+        vh = F.hardswish(F.linear(vin, q115_ste_soft(self.val_w1, qt), q115_ste_soft(self.val_b1, qt)))
+        vb = F.linear(vh, q115_ste_soft(self.val_w2, qt), q115_ste_soft(self.val_b2, qt))
+        vsk = F.linear(p_sums, q115_ste_soft(self.val_skip, qt))
+        wb = F.linear(vh, q115_ste_soft(self.win_w2, qt), q115_ste_soft(self.win_b2, qt))
+        val_out = 64.0 * torch.tanh(((vb + vsk) * pb6).sum(dim=1))
+        win_out = (wb * pb6).sum(dim=1)
+
+        # Aux 2-Bucket 5-Fam Endgame OLS Head (emp=10..26)
+        dd  = (planes14[:, 0] - planes14[:, 1]).sum(dim=(1, 2))
+        md  = (planes14[:, 3] - planes14[:, 4]).sum(dim=(1, 2))
+        st  = planes14[:, 7].sum(dim=(1, 2))
+        frd = (planes14[:, 5] - planes14[:, 6]).sum(dim=(1, 2))
+        cor = (planes14[:, 0] - planes14[:, 1])[:, [0, 0, 7, 7], [0, 7, 0, 7]].sum(dim=1)
+        par = torch.where((empties.long() & 1) == 1, torch.ones_like(empties), -torch.ones_like(empties))
+        eg_feat = torch.cat([p_sums, torch.stack([dd, md, st, frd, cor, par, torch.ones_like(empties)], dim=1)], dim=1)
+        t_eg = torch.clamp((empties - 10.0) * (1.0 / 16.0), 0.0, 1.0)
+        aux_eg = (1.0 - t_eg) * (eg_feat @ self.aux_eg_lo) + t_eg * (eg_feat @ self.aux_eg_hi)
+        return val_out, win_out, pol_logits, aux_eg
+
+
+def export_v20_q115_bin(model: Aoi64V20Pol, out_path: str):
+    tensors = model.export_tensor_list()
+    n_scales = len(tensors)
+    assert n_scales == 70 and n_scales <= 80, f"Scale count mismatch: {n_scales}"
+
+    hdr = np.zeros(model.HDR_I16, dtype=np.int16)
+    hdr[0] = np.int16(np.uint16(MAGIC_AOI64_V20 & 0xFFFF))
+    hdr[1] = np.int16(np.uint16((MAGIC_AOI64_V20 >> 16) & 0xFFFF))
+    hdr[2] = np.int16(VER_AOI64_V20)
+    hdr[3] = np.int16(n_scales)
+
+    chunks = [hdr]
+    for sc_idx, t in enumerate(tensors):
+        q, sc_bits = quantize_tensor_q115(t)
+        hdr[16 + sc_idx] = np.int16(np.uint16(sc_bits))
+        chunks.append(q)
+
+    raw_i16 = sum(c.size for c in chunks)
+    tot_i16 = ((raw_i16 + 7) // 8) * 8
+    tot_bytes = tot_i16 * 2
+    assert tot_bytes == 64832 and tot_bytes <= 65331 and (tot_bytes % 16 == 0), f"Bad size: {tot_bytes}"
+    if tot_i16 > raw_i16:
+        chunks.append(np.zeros(tot_i16 - raw_i16, dtype=np.int16))
+
+    full = np.concatenate(chunks, axis=0)
+    assert full.dtype == np.int16 and full.size * 2 == tot_bytes
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    full.tofile(out_path)
+    return tot_bytes
+
+
+@torch.no_grad()
+def evaluate_v20(model: Aoi64V20Pol, va18, val500, qat=True, bs=2048):
+    model.eval()
+    N = va18["N"]
+    pv, pw, pp = [], [], []
+    for s in range(0, N, bs):
+        v, w, p, _ = model(va18["planes"][s:s + bs].float(), va18["glob"][s:s + bs], va18["empties"][s:s + bs], qat=qat)
+        pv.append(v); pw.append(w); pp.append(p)
+    pv = torch.cat(pv); pw = torch.cat(pw); pp = torch.cat(pp)
+    em = va18["empties"]; y = va18["value"]; mv = va18["move"]
+    leg = va18["planes"][:, 3].reshape(N, 64) > 0.5
+    ml = pp.masked_fill(~leg, -1e9)
+    nz = y != 0
+
+    out = {}
+    for lo, hi, key in [(47, 60, "op"), (39, 46, "em"), (33, 38, "cm"), (28, 32, "lm"), (23, 27, "pe"), (19, 22, "s22"), (1, 18, "en")]:
+        mk = (em >= lo) & (em <= hi)
+        out[f"mae_{key}"]  = float((pv[mk] - y[mk]).abs().mean())
+        out[f"rmse_{key}"] = float(((pv[mk] - y[mk]) ** 2).mean().sqrt())
+        mknz = mk & nz
+        out[f"sv_{key}"]   = float(((pv[mknz] > 0) == (y[mknz] > 0)).float().mean()) * 100.0
+        out[f"t1_{key}"]   = float((ml[mk].argmax(1) == mv[mk]).float().mean()) * 100.0
+
+    m23 = em >= 23.0
+    m23nz = m23 & nz
+    out["mae23"] = float((pv[m23] - y[m23]).abs().mean())
+    out["win23"] = float(((pw[m23nz] > 0) == (y[m23nz] > 0)).float().mean()) * 100.0
+    out["bce23"] = float(F.binary_cross_entropy_with_logits(pw[m23nz], (y[m23nz] > 0).float()))
+    out["ce23"]  = float(F.cross_entropy(ml[m23], mv[m23]))
+    out["t1_23"] = float((ml[m23].argmax(1) == mv[m23]).float().mean()) * 100.0
+    out["mid_r"] = float(((pv[(em >= 23) & (em <= 46)] - y[(em >= 23) & (em <= 46)]) ** 2).mean().sqrt())
+    out["la_r"]  = float(((pv[(em >= 15) & (em <= 32)] - y[(em >= 15) & (em <= 32)]) ** 2).mean().sqrt())
+    out["all_r"] = float(((pv - y) ** 2).mean().sqrt())
+    out["win"]   = float(((pw[nz] > 0) == (y[nz] > 0)).float().mean()) * 100.0
+    out["ce"]    = float(F.cross_entropy(ml, mv))
+    out["t1"]    = float((ml.argmax(1) == mv).float().mean()) * 100.0
+
+    # SoftQ500 exact evaluation (matching train_v17_export.py / train_v7g2_export.py 1:1!)
+    dev = va18["planes"].device
+    idx_t = torch.from_numpy(val500["idx"]).to(dev)
+    pp5 = pp[idx_t].cpu().numpy()
+    Q16 = val500["q_d16"]
+    legal = Q16 > -100
+    qf = Q16.astype(np.float32)
+    qmax = np.where(legal, qf, -1e9).max(axis=1)
+    reg = np.where(legal, qmax[:, None] - qf, 0.0)
+    sm = np.where(legal, pp5, -1e9)
+    top1_reg = reg[np.arange(len(Q16)), sm.argmax(axis=1)]
+    out["t1r"] = float(top1_reg.mean())
+    out["opt"] = float((top1_reg == 0.0).mean() * 100.0)
+    def sq_at(T):
+        s_sh = (sm / T) - (sm / T).max(axis=1, keepdims=True)
+        ex = np.where(legal, np.exp(np.clip(s_sh, -50, 0)), 0.0)
+        p = ex / np.maximum(1e-12, ex.sum(axis=1, keepdims=True))
+        exp_reg = float((p * reg).sum(axis=1).mean())
+        t_sh = np.where(legal, (qf - qmax[:, None]) / 2.0, -1e9)
+        tex = np.where(legal, np.exp(np.clip(t_sh, -50, 0)), 0.0)
+        pt = tex / np.maximum(1e-12, tex.sum(axis=1, keepdims=True))
+        kl = float(np.where(legal & (pt > 1e-9), pt * (np.log(np.maximum(1e-9, pt)) - np.log(np.maximum(1e-9, p))), 0.0).sum(axis=1).mean())
+        return exp_reg, kl
+    out["exp"], _ = sq_at(1.0)
+    _, out["kl13"] = sq_at(1.3)
+
+    # STRICT emp >= 23 + SoftQ500 MCTS selection score (ZERO weight on emp <= 18!)
+    out["comp_v20"] = (
+        0.15 * out["mae_op"]
+        + 0.22 * out["mae_em"]
+        + 0.23 * out["mae_cm"]
+        + 0.20 * out["mae_lm"]
+        + 0.20 * out["mae_pe"]
+        + 1.60 * out["bce23"]
+        + 0.45 * out["ce23"]
+        + 0.12 * out["exp"]
+        + 0.06 * out["t1r"]
+    )
+    return out
+
+
+def run_cpu_unit_tests(out_test_bin: str = ""):
+    print("=== [Aoi-64 V20-5Fam-Pol ('OX20') CPU Unit Tests: Bytes, Scales, 8-Way D4, Export] ===", flush=True)
+    dev = torch.device("cpu")
+    masks = build_extra_global_masks(dev)
+    raw_v18 = load_corpus("data/val_d18.bin")
+    sub = {k: v[:16] for k, v in raw_v18.items()}
+    ds = prep_gpu_v4(sub, dev, masks)
+    pl0, gl0, em0 = ds["planes"].float(), ds["glob"], ds["empties"]
+
+    torch.manual_seed(777)
+    m = Aoi64V20Pol().to(dev).eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+
+    nbytes, n_scales, raw_i16 = m.q115_byte_size()
+    assert nbytes == 64832 and nbytes <= 65331 and (nbytes % 16 == 0), f"Bad bytes: {nbytes}"
+    assert n_scales == 70 and n_scales <= 80, f"Bad scales: {n_scales}"
+
+    with torch.no_grad():
+        v0, w0, p0, _ = m(pl0, gl0, em0, qat=True)
+        max_dv = max_dw = max_dp = 0.0
+        for sy in range(8):
+            vs, ws, ps, _ = m(apply_d4(pl0, sy), gl0, em0, qat=True)
+            ps_inv = invert_d4_pol(ps.view(-1, 8, 8), sy).reshape(-1, 64)
+            max_dv = max(max_dv, float((vs - v0).abs().max()))
+            max_dw = max(max_dw, float((ws - w0).abs().max()))
+            max_dp = max(max_dp, float((ps_inv - p0).abs().max()))
+        assert max_dv < 1e-4 and max_dw < 1e-4 and max_dp < 1e-4, f"D4 FAIL: {max_dv} {max_dw} {max_dp}"
+
+    if out_test_bin:
+        sz = export_v20_q115_bin(m, out_test_bin)
+        print(f"  [Export Test] Wrote {out_test_bin} ({sz:,} B)", flush=True)
+
+    print(f"  [PASS V20_5FAM_POL] bytes={nbytes:,} B ({nbytes/1024:.3f} KB <= 63.800 KB, 16B aligned) | "
+          f"scales={n_scales}/80 | D4(v={max_dv:.1e}, w={max_dw:.1e}, p={max_dp:.1e})", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--corpus", type=str, default="results/v9_p2/v9_train.v6train")
+    ap.add_argument("--extra-corpus", type=str, default="results/v9_p2/corpus_v19_l16_mid.bin")
+    ap.add_argument("--out-bin", type=str, default="")
+    ap.add_argument("--out-pt", type=str, default="")
+    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--qat-start", type=int, default=62)
+    ap.add_argument("--bs", type=int, default=4096)
+    ap.add_argument("--bs-extra", type=int, default=1024)
+    ap.add_argument("--w-extra", type=float, default=0.80)
+    ap.add_argument("--lr", type=float, default=9.5e-3)
+    ap.add_argument("--pat-wd", type=float, default=4.5e-3)
+    ap.add_argument("--oth-wd", type=float, default=2.0e-4)
+    ap.add_argument("--end-downw", type=float, default=0.75)
+    ap.add_argument("--mid-upw", type=float, default=1.35)
+    ap.add_argument("--eg-weight", type=float, default=0.14)
+    ap.add_argument("--ema-decay", type=float, default=0.9965)
+    ap.add_argument("--swa-last", type=int, default=6)
+    ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--unit-test-only", action="store_true")
+    args = ap.parse_args()
+
+    if args.unit_test_only:
+        run_cpu_unit_tests(out_test_bin=args.out_bin)
+        return
+
+    assert args.out_bin, "--out-bin is required"
+    torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda")
+    masks = build_extra_global_masks(device)
+    val500 = dict(np.load(VAL500_NPZ))
+
+    t0 = time.time()
+    recs = load_v6train(args.corpus)
+    N_all = len(recs)
+    raw_all = {
+        "P": torch.from_numpy(recs["P"].view(np.int64).copy()),
+        "O": torch.from_numpy(recs["O"].view(np.int64).copy()),
+        "move": torch.from_numpy(recs["move"].astype(np.int64)),
+        "value": torch.from_numpy(recs["value"].astype(np.float32)),
+        "empties": torch.from_numpy(recs["empties"].astype(np.float32)),
+    }
+    tr = prep_gpu_v4(raw_all, device, masks)
+    fl = recs["flags"]
+    tr["w_val"]     = torch.from_numpy(recs["w_val"].copy()).to(device)
+    tr["w_pol"]     = torch.from_numpy(recs["w_pol"].copy()).to(device)
+    tr["t_val_w"]   = torch.from_numpy(recs["t_val_w"].copy()).to(device)
+    tr["t_val"]     = torch.from_numpy(recs["t_val"].copy()).to(device)
+    tr["t_win"]     = torch.from_numpy(recs["t_win"].copy()).to(device)
+    tr["t_pol"]     = torch.from_numpy(recs["t_pol"].view(np.float16).copy()).reshape(N_all, 8, 8).to(device)
+    tr["q_soft"]    = torch.from_numpy(recs["q_soft"].reshape(N_all, 8, 8).copy()).to(device)
+    tr["is_d10_sq"] = torch.from_numpy((fl & REC_IS_D10) != 0).to(device)
+    tr["is_d9_sq"]  = torch.from_numpy((fl & REC_IS_D9)  != 0).to(device)
+    tr["is_deep"]   = torch.from_numpy((fl & REC_IS_DEEP) != 0).to(device)
+    tr["eg_ok"]     = torch.from_numpy((fl & REC_EG_OK) != 0).to(device)
+
+    # Clean MCTS Phase Weighting: sharp emp>=23 focus while keeping end_downw=0.75 + eg_weight=0.14 for <=5.45d 5-Fam OLS!
+    em_all = tr["empties"]
+    m_e1 = em_all <= 14.0
+    m_e2 = (em_all > 14.0) & (em_all <= 18.0)
+    tr["w_val"] = torch.where(m_e1, tr["w_val"] * args.end_downw, tr["w_val"])
+    tr["w_pol"] = torch.where(m_e1, tr["w_pol"] * args.end_downw, tr["w_pol"])
+    tr["w_val"] = torch.where(m_e2, tr["w_val"] * (0.5 * (1.0 + args.end_downw)), tr["w_val"])
+    tr["w_pol"] = torch.where(m_e2, tr["w_pol"] * (0.5 * (1.0 + args.end_downw)), tr["w_pol"])
+    m_mid = em_all >= 23.0
+    tr["w_val"] = torch.where(m_mid, tr["w_val"] * args.mid_upw, tr["w_val"])
+    tr["w_pol"] = torch.where(m_mid, tr["w_pol"] * (0.60 + 0.40 * args.mid_upw), tr["w_pol"])
+
+    ex = None
+    if args.extra_corpus and args.bs_extra > 0 and args.w_extra > 0.0 and os.path.isfile(args.extra_corpus):
+        raw_ex_np = np.fromfile(args.extra_corpus, dtype=np.dtype([
+            ("P", "<u8"), ("O", "<u8"), ("move", "i1"), ("val", "i1"),
+            ("empties", "u1"), ("game_res", "i1"), ("num_legal", "u1"), ("flags", "u1"), ("gid", "<u2"),
+        ]))
+        Ne = len(raw_ex_np)
+        is_off = (raw_ex_np["flags"] & 8) != 0
+        v_eval = raw_ex_np["val"].astype(np.float32)
+        v_res  = raw_ex_np["game_res"].astype(np.float32)
+        y_ex = np.where(is_off, 0.85 * v_eval + 0.15 * v_res, 0.70 * v_eval + 0.30 * v_res).astype(np.float32)
+        raw_ex = {
+            "P": torch.from_numpy(raw_ex_np["P"].view(np.int64).copy()),
+            "O": torch.from_numpy(raw_ex_np["O"].view(np.int64).copy()),
+            "move": torch.from_numpy(raw_ex_np["move"].astype(np.int64)),
+            "value": torch.from_numpy(y_ex),
+            "empties": torch.from_numpy(raw_ex_np["empties"].astype(np.float32)),
+        }
+        ex = prep_gpu_v4(raw_ex, device, masks)
+        ex["is_off"] = torch.from_numpy(is_off).to(device)
+        print(f"[V20 Clean Extra] Loaded {Ne:,} 0-overlap l=14/l=12 recs (onpol={int((~is_off).sum()):,}, offpol={int(is_off.sum()):,})", flush=True)
+
+    raw_v18 = load_corpus("data/val_d18.bin")
+    va18 = prep_gpu_v4(raw_v18, device, masks)
+    print(f"[V20-5Fam-Pol Train] Loaded {N_all:,} v9_train recs in {time.time()-t0:.1f}s", flush=True)
+
+    torch.manual_seed(args.seed); np.random.seed(args.seed)
+    model = Aoi64V20Pol().to(device)
+    nb, nsc, _ = model.q115_byte_size()
+    assert nb == 64832 and nb <= 65331 and nsc == 70
+
+    model.eval()
+    with torch.no_grad():
+        pl0 = va18["planes"][:16].float(); gl0 = va18["glob"][:16]; em0 = va18["empties"][:16]
+        v0, w0, p0, _ = model(pl0, gl0, em0, qat=True)
+        dv = dw = dp = 0.0
+        for sy in range(1, 8):
+            vs, ws, ps, _ = model(apply_d4(pl0, sy), gl0, em0, qat=True)
+            ps_inv = invert_d4_pol(ps.reshape(-1, 8, 8), sy).reshape(-1, 64)
+            dv = max(dv, float((v0 - vs).abs().max()))
+            dw = max(dw, float((w0 - ws).abs().max()))
+            dp = max(dp, float((p0 - ps_inv).abs().max()))
+        assert dv < 1e-3 and dw < 1e-3 and dp < 1e-3, f"D4 FAIL dv={dv} dw={dw} dp={dp}"
+    print(f"=== [Aoi-64 V20-5Fam-Pol ('OX20')] bytes={nb:,} B ({nb/1024:.3f} KB <= 63.80 KB, {nsc}/80 scales) | "
+          f"D4 dv={dv:.1e} dp={dp:.1e} | ep={args.epochs} (QAT>={args.qat_start}) extra={ex['N'] if ex else 0:,} (NO d10 offpol!) ===", flush=True)
+
+    ema_model = copy.deepcopy(model)
+    train_fn = torch.compile(model)
+    qat_zero = torch.tensor(0.0, device=device, dtype=torch.float32)
+    qat_one  = torch.tensor(1.0, device=device, dtype=torch.float32)
+
+    pat_params = [p for n, p in model.named_parameters() if n.startswith("pat_")]
+    oth_params = [p for n, p in model.named_parameters() if not n.startswith("pat_")]
+    opt = torch.optim.AdamW([
+        {"params": oth_params, "lr": args.lr, "weight_decay": args.oth_wd},
+        {"params": pat_params, "lr": args.lr * 1.25, "weight_decay": args.pat_wd},
+    ], betas=(0.9, 0.98))
+
+    spe = max(1, N_all // args.bs)
+    n_drop = spe * args.bs
+    total_steps = args.epochs * spe
+    min_lr = 8.0e-5
+
+    def lr_lam(step):
+        w = min(350, max(30, total_steps // 16))
+        if step < w:
+            return float(step + 1) / w
+        prog = (step - w) / max(1, total_steps - w)
+        return (min_lr / args.lr) + (1.0 - min_lr / args.lr) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lam)
+    T_kl = 1.25; T_kl2 = T_kl * T_kl
+    best_sel = 1e9; best_state = None; best_ep = 0; gstep = 0
+    swa_sum = None; swa_cnt = 0
+    t_loop = time.time()
+
+    for ep in range(1, args.epochs + 1):
+        model.train()
+        uq = qat_one if (ep >= args.qat_start) else qat_zero
+        perm = torch.randperm(N_all, device=device)[:n_drop]
+
+        for s in range(0, n_drop, args.bs):
+            idx = perm[s:s + args.bs]
+            pl = tr["planes"][idx].float(); gl = tr["glob"][idx]; em = tr["empties"][idx]
+            mv = tr["move"][idx]; yv = tr["value"][idx]
+            w_val = tr["w_val"][idx]; w_pol = tr["w_pol"][idx]
+            is_d10 = tr["is_d10_sq"][idx]; is_d9 = tr["is_d9_sq"][idx]
+            is_deep = tr["is_deep"][idx]; eg_ok = tr["eg_ok"][idx]
+            q_mat = tr["q_soft"][idx].float(); tv = tr["t_val"][idx].float()
+            tw = tr["t_win"][idx].float(); tp = tr["t_pol"][idx].float()
+
+            sym = torch.randint(0, 8, (pl.shape[0],), device=device)
+            r, c = mv // 8, mv % 8
+            mt, mv_f, mh = (sym & 4) != 0, (sym & 2) != 0, (sym & 1) != 0
+            pl = torch.where(mt[:, None, None, None], pl.transpose(2, 3), pl)
+            r, c = torch.where(mt, c, r), torch.where(mt, r, c)
+            pl = torch.where(mv_f[:, None, None, None], pl.flip(2), pl)
+            r = torch.where(mv_f, 7 - r, r)
+            pl = torch.where(mh[:, None, None, None], pl.flip(3), pl)
+            c = torch.where(mh, 7 - c, c)
+            mv_aug = r * 8 + c
+            q_mat = torch.where(mt[:, None, None], q_mat.transpose(1, 2), q_mat)
+            q_mat = torch.where(mv_f[:, None, None], q_mat.flip(1), q_mat)
+            q_mat = torch.where(mh[:, None, None], q_mat.flip(2), q_mat)
+            q_flat = q_mat.reshape(-1, 64)
+            tp = torch.where(mt[:, None, None], tp.transpose(1, 2), tp)
+            tp = torch.where(mv_f[:, None, None], tp.flip(1), tp)
+            tp = torch.where(mh[:, None, None], tp.flip(2), tp)
+            tp_flat = tp.reshape(-1, 64)
+
+            Bp = pl.shape[0]
+            if ex is not None:
+                e_idx = torch.randint(0, ex["N"], (args.bs_extra,), device=device)
+                epl = ex["planes"][e_idx].float(); egl = ex["glob"][e_idx]; eem = ex["empties"][e_idx]
+                eyv = ex["value"][e_idx]; emv = ex["move"][e_idx]; eoff = ex["is_off"][e_idx]
+                esym = torch.randint(0, 8, (epl.shape[0],), device=device)
+                er, ec = emv // 8, emv % 8
+                emt, emvf, emh = (esym & 4) != 0, (esym & 2) != 0, (esym & 1) != 0
+                epl = torch.where(emt[:, None, None, None], epl.transpose(2, 3), epl)
+                er, ec = torch.where(emt, ec, er), torch.where(emt, er, ec)
+                epl = torch.where(emvf[:, None, None, None], epl.flip(2), epl)
+                er = torch.where(emvf, 7 - er, er)
+                epl = torch.where(emh[:, None, None, None], epl.flip(3), epl)
+                ec = torch.where(emh, 7 - ec, ec)
+                emv_aug = er * 8 + ec
+
+                pl_cat = torch.cat([pl, epl], dim=0)
+                gl_cat = torch.cat([gl, egl], dim=0)
+                em_cat = torch.cat([em, eem], dim=0)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    pv_all, wl_all, pol_all, peg_all = train_fn(pl_cat, gl_cat, em_cat, qat=uq)
+                pred_v, win_l, pol_l, pred_eg = pv_all[:Bp].float(), wl_all[:Bp].float(), pol_all[:Bp].float(), peg_all[:Bp].float()
+                epv, ewl, epol = pv_all[Bp:].float(), wl_all[Bp:].float(), pol_all[Bp:].float()
+            else:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    pred_v, win_l, pol_l, pred_eg = train_fn(pl, gl, em, qat=uq)
+                pred_v, win_l, pol_l, pred_eg = pred_v.float(), win_l.float(), pol_l.float(), pred_eg.float()
+
+            loss_v = (F.smooth_l1_loss(pred_v, yv, beta=1.5, reduction="none") * w_val).mean()
+            y_win = torch.where(yv > 0, torch.ones_like(yv), torch.where(yv < 0, torch.zeros_like(yv), torch.full_like(yv, 0.5)))
+            loss_w = (F.binary_cross_entropy_with_logits(win_l, y_win, reduction="none") * w_val).mean()
+            loss_kd_v = (F.smooth_l1_loss(pred_v, tv, beta=2.0, reduction="none") * w_val * tr["t_val_w"][idx]).mean()
+            loss_kd_w = (F.binary_cross_entropy_with_logits(win_l, torch.sigmoid(tw), reduction="none") * w_val * 0.22).mean()
+            eg_m = ((em >= 10.0) & (em <= 26.0) & eg_ok).float()
+            loss_eg = (F.smooth_l1_loss(pred_eg, yv, beta=2.0, reduction="none") * w_val * eg_m).sum() / (eg_m.sum() + 1e-6)
+
+            legal_m = pl[:, 3].reshape(-1, 64) > 0.5
+            ml = pol_l.masked_fill(~legal_m, -1e9)
+            log_p_s1 = F.log_softmax(ml, dim=1)
+            tp_m = tp_flat.masked_fill(~legal_m, -1e9)
+            log_p_st = F.log_softmax(ml / T_kl, dim=1)
+            p_t = F.softmax(tp_m / T_kl, dim=1)
+            kl_kd = torch.where(legal_m, p_t * (torch.log(p_t.clamp_min(1e-8)) - log_p_st), torch.zeros_like(p_t)).sum(dim=1) * T_kl2
+
+            has_any_sq = is_d10 | is_d9
+            q_valid = legal_m & (q_flat > -100.0) & has_any_sq.unsqueeze(1)
+            q_max = q_flat.masked_fill(~q_valid, -1e9).amax(dim=1, keepdim=True)
+            adv = (q_flat - q_max).masked_fill(~q_valid, 0.0)
+            p_sq18 = F.softmax((adv / 1.8).masked_fill(~q_valid, -1e9), dim=1)
+            kl_sq18 = torch.where(q_valid, p_sq18 * (torch.log(p_sq18.clamp_min(1e-8)) - log_p_s1), torch.zeros_like(p_sq18)).sum(dim=1)
+            p_sq20 = F.softmax((adv / 2.0).masked_fill(~q_valid, -1e9), dim=1)
+            kl_sq20 = torch.where(q_valid, p_sq20 * (torch.log(p_sq20.clamp_min(1e-8)) - log_p_s1), torch.zeros_like(p_sq20)).sum(dim=1)
+
+            opt_m = q_valid & (adv >= -1e-4)
+            pol_opt = (pol_l * opt_m.float()).sum(dim=1, keepdim=True) / opt_m.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+            tgt_reg = adv.clamp(-16.0, 0.0) * 0.5
+            reg_loss = (F.smooth_l1_loss(pol_l - pol_opt, tgt_reg, beta=1.0, reduction="none") * q_valid.float()).sum(dim=1) / q_valid.float().sum(dim=1).clamp_min(1.0)
+
+            ce_raw = F.cross_entropy(ml, mv_aug, reduction="none")
+            mean_log_p = (log_p_s1 * legal_m.float()).sum(dim=1) / legal_m.float().sum(dim=1).clamp_min(1.0)
+            ce_ls05 = 0.95 * ce_raw - 0.05 * mean_log_p
+
+            f_d10 = is_d10.float(); f_d9 = is_d9.float(); f_non = (1.0 - f_d10 - f_d9).clamp_min(0.0)
+            pol_per_b = (
+                f_d10 * (0.60 * kl_sq18 + 0.25 * reg_loss + 0.95 * kl_kd)
+                + f_d9 * (0.15 * kl_sq20 + 1.05 * kl_kd)
+                + f_non * (1.05 * kl_kd)
+                + is_deep.float() * (0.35 * ce_ls05)
+            )
+            loss = loss_v + loss_kd_v + 1.20 * loss_w + loss_kd_w + (pol_per_b * w_pol).mean() + args.eg_weight * loss_eg
+
+            if ex is not None:
+                ey_win = torch.where(eyv > 0, torch.ones_like(eyv), torch.where(eyv < 0, torch.zeros_like(eyv), torch.full_like(eyv, 0.5)))
+                eloss_v = F.smooth_l1_loss(epv, eyv, beta=1.5)
+                eloss_w = F.binary_cross_entropy_with_logits(ewl, ey_win)
+                eleg_m = epl[:, 3].reshape(-1, 64) > 0.5
+                eml = epol.masked_fill(~eleg_m, -1e9)
+                elogp = F.log_softmax(eml, dim=1)
+                ece_raw = F.cross_entropy(eml, emv_aug, reduction="none")
+                emean_lp = (elogp * eleg_m.float()).sum(dim=1) / eleg_m.float().sum(dim=1).clamp_min(1.0)
+                eloss_p = (0.95 * ece_raw - 0.05 * emean_lp).mean()
+                loss = loss + args.w_extra * (eloss_v + 1.20 * eloss_w + 0.45 * eloss_p)
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
+            opt.step()
+            sched.step()
+            gstep += 1
+
+            ema_d = min(args.ema_decay, (1.0 + gstep) / (10.0 + gstep))
+            with torch.no_grad():
+                for pe, pm in zip(ema_model.parameters(), model.parameters()):
+                    pe.data.mul_(ema_d).add_(pm.data, alpha=1.0 - ema_d)
+
+        if args.swa_last > 0 and ep > args.epochs - args.swa_last:
+            if swa_sum is None:
+                swa_sum = {k: v.detach().float().clone() for k, v in ema_model.state_dict().items()}
+            else:
+                for k, v in ema_model.state_dict().items():
+                    swa_sum[k].add_(v.detach().float())
+            swa_cnt += 1
+
+        if ep in (1, 15, 30, 48, args.qat_start) or (ep >= args.qat_start + 2 and (ep % 3 == 0 or ep == args.epochs)):
+            ev = evaluate_v20(ema_model, va18, val500, qat=True)
+            mark = ""
+            if ep >= args.qat_start + 2 and ev["comp_v20"] < best_sel:
+                best_sel = ev["comp_v20"]; best_ep = ep
+                best_state = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+                mark = " *BEST*"
+            print(f"  [V20] ep={ep:2d} ({(time.time()-t_loop)/60:.2f}m) | MAE23={ev['mae23']:.3f} "
+                  f"[47+:{ev['mae_op']:.3f} 39-46:{ev['mae_em']:.3f} 33-38:{ev['mae_cm']:.3f} 28-32:{ev['mae_lm']:.3f} 23-27:{ev['mae_pe']:.3f}] | "
+                  f"MID={ev['mid_r']:.3f} LA={ev['la_r']:.3f} | Win23={ev['win23']:.2f}% T1_23={ev['t1_23']:.2f}% | "
+                  f"SQ: T1R={ev['t1r']:.3f} Exp={ev['exp']:.3f} Opt={ev['opt']:.1f}% | c20={ev['comp_v20']:.4f}{mark}", flush=True)
+
+    train_min = (time.time() - t_loop) / 60.0
+    if best_state is not None:
+        ema_model.load_state_dict(best_state)
+    if swa_sum is not None and swa_cnt >= 2:
+        swa_state = {k: (v / float(swa_cnt)).to(ema_model.state_dict()[k].dtype) for k, v in swa_sum.items()}
+        ema_model.load_state_dict(swa_state)
+        ev_swa = evaluate_v20(ema_model, va18, val500, qat=True)
+        print(f"  [V20 Tail-SWA ({swa_cnt} snaps)] MAE23={ev_swa['mae23']:.3f} MID={ev_swa['mid_r']:.3f} LA={ev_swa['la_r']:.3f} Win23={ev_swa['win23']:.2f}% T1_23={ev_swa['t1_23']:.2f}% c20={ev_swa['comp_v20']:.4f} (vs best={best_sel:.4f})", flush=True)
+        if ev_swa["comp_v20"] >= best_sel and best_state is not None:
+            ema_model.load_state_dict(best_state)
+
+    ev_q = evaluate_v20(ema_model, va18, val500, qat=True)
+    ev_f = evaluate_v20(ema_model, va18, val500, qat=False)
+    sz = export_v20_q115_bin(ema_model, args.out_bin)
+    (w24_5, r5_all, r5_18, r5_22), (w20_3, r3_all, r3_18, r3_22), n_ols = fit_ols_v19(ema_model, recs, va18, raw_v18, device, masks)
+    if args.out_pt:
+        torch.save({"model": ema_model.state_dict(), "ev_q": ev_q, "ols5": w24_5, "ols3": w20_3, "best_ep": best_ep}, args.out_pt)
+
+    print(f"\n=== [V20-5Fam-Pol COMPLETE ({sz:,} B = {sz/1024:.3f} KB, {train_min:.2f}m, best_ep={best_ep})] ===", flush=True)
+    print(f"  Exported: {args.out_bin}", flush=True)
+    print(f"  val_d18 (Q1.15, emp>=23): MAE23={ev_q['mae23']:.3f} [47+:{ev_q['mae_op']:.3f}({ev_q['sv_op']:.1f}%) 39-46:{ev_q['mae_em']:.3f}({ev_q['sv_em']:.1f}%) "
+          f"33-38:{ev_q['mae_cm']:.3f}({ev_q['sv_cm']:.1f}%) 28-32:{ev_q['mae_lm']:.3f}({ev_q['sv_lm']:.1f}%) 23-27:{ev_q['mae_pe']:.3f}({ev_q['sv_pe']:.1f}%)]", flush=True)
+    print(f"  RMSE/Pol: ALL={ev_q['all_r']:.3f} MID={ev_q['mid_r']:.3f} LA={ev_q['la_r']:.3f} | Win23={ev_q['win23']:.2f}% BCE23={ev_q['bce23']:.4f} CE23={ev_q['ce23']:.3f} T1_23={ev_q['t1_23']:.2f}% | AllWin={ev_q['win']:.2f}% T1={ev_q['t1']:.2f}%", flush=True)
+    print(f"  SoftQ500: T1R={ev_q['t1r']:.3f}d Exp={ev_q['exp']:.3f}d Opt={ev_q['opt']:.1f}% KL1.3={ev_q['kl13']:.3f} | FP32->Q1.15 dMAE23={ev_q['mae23']-ev_f['mae23']:+.4f}d dExp={ev_q['exp']-ev_f['exp']:+.4f}d", flush=True)
+    print(f"  2-Bucket 5-Fam OLS (n={n_ols:,}): ALL={r5_all:.4f} (18..21:{r5_18:.3f}, 22..26:{r5_22:.3f})", flush=True)
+    print(f"  2-Bucket 3-Fam OLS (n={n_ols:,}): ALL={r3_all:.4f} (18..21:{r3_18:.3f}, 22..26:{r3_22:.3f})", flush=True)
+    print("[OLS5_LO] " + ",".join(f"{x:.5f}" for x in w24_5[:12]), flush=True)
+    print("[OLS5_HI] " + ",".join(f"{x:.5f}" for x in w24_5[12:]), flush=True)
+    print("[OLS3_LO] " + ",".join(f"{x:.5f}" for x in w20_3[:10]), flush=True)
+    print("[OLS3_HI] " + ",".join(f"{x:.5f}" for x in w20_3[10:]), flush=True)
+
+
+if __name__ == "__main__":
+    main()
