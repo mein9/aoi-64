@@ -76,6 +76,8 @@ struct TurboMctsConfigV5 {
     int mpc_max_depth = 0;      // invoke 16T solve_mpc for emp <= mpc_max_depth (e.g. 24)
     int mpc_min_lvl = 2;        // 1=z1.4, 2=z1.8, 3=z2.3
     int mpc_lvl2_min_emp = 0;   // V20: if >0, enforce strict lvl>=3 for emp < mpc_lvl2_min_emp (e.g. 27 -> lvl3<=26, lvl2>=27!)
+    bool mpc_anytime_24 = false; // V46: keep completed lvl=2 anytime floor at emp>=24 instead of discarding on lvl=3 timeout
+    float mpc_cap_frac = 0.0f;   // V46: cap solve_mpc time slice at emp=25..28 (e.g. 0.55) so MCTS never gets starved on timeout
     bool exact_boost = false;   // boosted emp 19..22 time weights + lower exact ms thresholds
     int k_sib = 1;              // H6.2 Unbiased Sibling-Bundle MCTS: 1=off, 2..4=bundle up to K_sib-1 siblings
     float sib_pmin = 0.04f;     // min prior for bundled unexpanded sibling
@@ -183,6 +185,12 @@ struct TurboMctsConfigV5 {
     float lq_w = 0.35f;            // V24: Blend weight toward v_nn + clamp(swing, -24, 24) on triggered tactical leaves
     bool wdl_backup = false;       // V43: Aurel-style 0.98-clamped WDL backup + strict {-1,0,+1} terminals + 5-tier proof pick
     float wdl_w = 0.75f;           // V43: WDL logit weight in wdl_backup leaf utility (default 0.75)
+    bool dag_exact = false;        // V53 (#558 R1): Exact-proof + visit-weighted DagTT transposition sharing
+    float root_mm_end = -1.0f;     // V53 (#558 R2): Optional emp=29..23 cur_root_mm_ ramp (<0 = legacy frozen root_mm)
+    bool dyn_clock_v53 = false;    // V53 (#558 R2): Recalibrated MPC<=22 res_ext (18ms) & WIN_W>=0.50 easy_stop (0.48)
+    bool dyn_cpuct = false;        // V53 (#563 HexODE Steal #2): KataGo utility-stdev scaled dynamic cPUCT
+    float cpuct_stdev_scale = 0.40f; // V53 (#563): stdev_fac = 1 + scale * (stdev / 0.40 - 1)
+    bool kfpu_raw = false;         // V53 (#563 HexODE Steal #2): raw_v-blended KataGo FPU (avg_w=vp^2)
     int ccd_offset = 0;            // Internal: 0=CCD0(cpu 0..7), 8=CCD1(cpu 8..15)
     int arena_cap = 6000000;
     int compact_threshold = 5500000;
@@ -402,6 +410,7 @@ private:
 // 100% race-free & zero-spin under concurrent 8T PAR_DRAIN / PAR_INS stores & probes!
 class TurboDagTTV5 {
 public:
+    static constexpr int32_t EXACT_SENTINEL = 1000000000; // visits >= EXACT_SENTINEL encodes exact disc = visits - EXACT_SENTINEL - 64
     struct alignas(32) Entry {
         std::atomic<uint32_t> seq{0}; // odd = writer active, even = consistent
         std::atomic<int32_t>  visits{0};
@@ -436,7 +445,7 @@ public:
         uint32_t g = e.gen.load(std::memory_order_relaxed);
         if (g != cur_gen_) return false;
         int32_t v = e.visits.load(std::memory_order_relaxed);
-        if (v < min_v) return false;
+        if (v < min_v || v >= EXACT_SENTINEL) return false;
         uint64_t eP = e.P.load(std::memory_order_relaxed);
         uint64_t eO = e.O.load(std::memory_order_relaxed);
         float mm = e.mm_val.load(std::memory_order_relaxed);
@@ -445,8 +454,78 @@ public:
         if (eP == P && eO == O) { out_mm = mm; return true; }
         return false;
     }
+    inline bool probe_exact(uint64_t P, uint64_t O, int8_t& out_disc) const {
+        if ((P | O) == 0ULL) return false;
+        const Entry& e = tab_[hash_pos_tb(P, O) & mask_];
+        uint32_t s1 = e.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) return false;
+        uint32_t g = e.gen.load(std::memory_order_relaxed);
+        if (g != cur_gen_) return false;
+        int32_t v = e.visits.load(std::memory_order_relaxed);
+        if (v < EXACT_SENTINEL) return false;
+        uint64_t eP = e.P.load(std::memory_order_relaxed);
+        uint64_t eO = e.O.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (e.seq.load(std::memory_order_relaxed) != s1) return false;
+        if (eP == P && eO == O) { out_disc = (int8_t)(v - EXACT_SENTINEL - 64); return true; }
+        return false;
+    }
+    inline bool probe_ex(uint64_t P, uint64_t O, int min_v, float& out_mm, int& out_visits, bool& out_exact, int8_t& out_disc) const {
+        if ((P | O) == 0ULL) return false;
+        const Entry& e = tab_[hash_pos_tb(P, O) & mask_];
+        uint32_t s1 = e.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) return false;
+        uint32_t g = e.gen.load(std::memory_order_relaxed);
+        if (g != cur_gen_) return false;
+        int32_t v = e.visits.load(std::memory_order_relaxed);
+        if (v < min_v) return false;
+        uint64_t eP = e.P.load(std::memory_order_relaxed);
+        uint64_t eO = e.O.load(std::memory_order_relaxed);
+        float mm = e.mm_val.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (e.seq.load(std::memory_order_relaxed) != s1) return false;
+        if (eP == P && eO == O) {
+            if (v >= EXACT_SENTINEL) {
+                out_exact = true;
+                out_disc = (int8_t)(v - EXACT_SENTINEL - 64);
+                out_visits = v;
+                out_mm = mm;
+            } else {
+                out_exact = false;
+                out_disc = 0;
+                out_visits = v;
+                out_mm = mm;
+            }
+            return true;
+        }
+        return false;
+    }
+    inline void store_exact(uint64_t P, uint64_t O, int8_t disc) {
+        if ((P | O) == 0ULL) return;
+        Entry& e = tab_[hash_pos_tb(P, O) & mask_];
+        // Fast lockless skip if exact proof for (P, O) is already stored in this generation (0 CAS contention!)
+        uint32_t s = e.seq.load(std::memory_order_acquire);
+        if (s & 1u) return;
+        if (e.gen.load(std::memory_order_relaxed) == cur_gen_ &&
+            e.visits.load(std::memory_order_relaxed) >= EXACT_SENTINEL &&
+            e.P.load(std::memory_order_relaxed) == P &&
+            e.O.load(std::memory_order_relaxed) == O) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) == s) return;
+        }
+        if (!e.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+            return;
+        }
+        e.P.store(P, std::memory_order_relaxed);
+        e.O.store(O, std::memory_order_relaxed);
+        e.mm_val.store((float)disc, std::memory_order_relaxed);
+        e.visits.store(EXACT_SENTINEL + (int32_t)disc + 64, std::memory_order_relaxed);
+        e.gen.store(cur_gen_, std::memory_order_relaxed);
+        e.seq.store(s + 2u, std::memory_order_release);
+    }
     inline void store(uint64_t P, uint64_t O, float mm_val, int visits) {
         if ((P | O) == 0ULL) return;
+        if (visits >= EXACT_SENTINEL) visits = EXACT_SENTINEL - 1;
         Entry& e = tab_[hash_pos_tb(P, O) & mask_];
         uint32_t s = e.seq.load(std::memory_order_relaxed);
         if (s & 1u) return; // writer active on this bucket -> skip without spinning!
@@ -457,7 +536,9 @@ public:
         uint64_t eP = e.P.load(std::memory_order_relaxed);
         uint64_t eO = e.O.load(std::memory_order_relaxed);
         int32_t  ev = (eg == cur_gen_) ? e.visits.load(std::memory_order_relaxed) : 0;
-        if (eg == cur_gen_ && eP == P && eO == O) {
+        if (eg == cur_gen_ && ev >= EXACT_SENTINEL) {
+            // NEVER overwrite an exact proof with a non-exact store!
+        } else if (eg == cur_gen_ && eP == P && eO == O) {
             if (visits >= ev) {
                 e.mm_val.store(mm_val, std::memory_order_relaxed);
                 e.visits.store(visits, std::memory_order_relaxed);
@@ -499,10 +580,18 @@ public:
         uint8_t num_children = 0;
         uint8_t flags = 0;       // bit0: expanded, bit1: terminal, bit2: exact_val, bit3: exact_win, bit4: oneply_seeded
         int8_t  best_mm_ci = -1;
-        uint8_t pad_ = 0;
-        int32_t pad2_ = 0;
+        int8_t  raw_v_q = 0;     // V53 (#563): quantized raw_v in [-127..+127] (reuses former 1B pad_, exact 32B!)
+        float   w2_sum = 0.0f;   // V53 (#563): sum(v^2) for KataGo stdev dyncpuct (reuses former 4B pad2_, exact 32B!)
     };
     static_assert(sizeof(HotNode) == 32, "HotNode must be exactly 32 bytes!");
+
+    static inline int8_t encode_raw_v_q7(float x) {
+        float c = (x < -1.0f) ? -1.0f : ((x > 1.0f) ? 1.0f : x);
+        int iv = (int)(c * 127.0f + ((c >= 0.0f) ? 0.5f : -0.5f));
+        if (iv < -127) iv = -127;
+        if (iv > 127) iv = 127;
+        return (int8_t)iv;
+    }
 
     struct alignas(16) ColdBoard {
         uint64_t P = 0;
@@ -1066,6 +1155,123 @@ public:
     double allocate_time_ms(int empties, double input_ms) const {
         if (cfg_.scheme == 'A' || cfg_.scheme == 'a') return std::max(0.05, input_ms * 0.90);
         auto eff_w = [&](int e) -> double {
+            // V57 (v17_clock == 10): #620/#622 Golden-Peak MPC_DEPTH=24 Clock!
+            // Reclaims unused ~5-7% rem@22 surplus (52->24/28ms since MPC_DEPTH=24 pre-warms end_1_22 to ~18ms)
+            // directly into MCTS emp=25..46 (+23-35ms = +40-61K sims/g) AND lifts a24 solver budget (+2.4-10.6ms),
+            // landing squarely at ~95-96% <= 100.0% on BOTH 16T and 4T with rem@22 >= 2.3x end_1_22!
+            if (cfg_.v17_clock == 10 && cfg_.use_solver) {
+                double w;
+                if (e <= 12)      w = 0.005;
+                else if (e <= 14) w = 0.015;
+                else if (e <= 16) w = 0.04;
+                else if (e <= 18) w = 0.25;
+                else if (e <= 20) w = 2.40;
+                else if (e <= 22) w = 4.00;
+                else if (e == 23) w = 6.00;
+                else if (e == 24) w = 6.40;
+                else if (e == 25) w = 6.60;
+                else if (e == 26) w = 6.80;
+                else if (e == 27) w = 11.60;
+                else if (e == 28) w = 11.20;
+                else if (e <= 30) w = 15.60;
+                else if (e <= 32) w = 14.00;
+                else if (e <= 36) w = 5.80;
+                else if (e <= 38) w = 4.20;
+                else if (e <= 46) w = 3.25;
+                else              w = 2.00;
+                if (empties >= 25) {
+                    if (e <= 18)                 w = 0.01;
+                    else if (e == 19 || e == 20) w = 0.04;
+                    else if (e == 21 || e == 22) w = 0.08;
+                    else if (e == 23)            w = 3.80;
+                    else if (e == 24)            w = 4.10;
+                } else if (empties >= 23) {
+                    if (e <= 18)                 w = 0.01;
+                    else if (e == 19 || e == 20) w = 0.04;
+                    else if (e == 21 || e == 22) w = 0.08;
+                } else if (empties >= 21) {
+                    if (e <= 18)                 w = 0.04;
+                    else if (e == 19 || e == 20) w = 0.85;
+                }
+                return w;
+            }
+            // V55 (v17_clock == 9): Autopsy #583/#584 Rebalanced Clock for MPC_DEPTH=22!
+            // Reclaims ~50ms from over-spent emp=27..28 (130->78ms) & 25..26 (53->42ms) into:
+            //   - emp=23..24 (16->40ms, 2.5x sims matching EG 40.1ms!)
+            //   - emp=19..22 exact-solve reserve (rem@22 ~51-54ms -> 27-30ms/mv, killing 40.6% solver timeouts!)
+            //   - emp=29..32 (94->104ms). Zero lookahead discount on MCTS moves emp=23..26!
+            if (cfg_.v17_clock == 9 && cfg_.use_solver) {
+                double w;
+                if (e <= 12)      w = 0.005;
+                else if (e <= 14) w = 0.015;
+                else if (e <= 16) w = 0.04;
+                else if (e <= 18) w = 0.25;
+                else if (e <= 20) w = 2.60;
+                else if (e <= 22) w = 4.40;
+                else if (e == 23) w = 5.10;
+                else if (e == 24) w = 5.50;
+                else if (e == 25) w = 5.90;
+                else if (e == 26) w = 6.10;
+                else if (e == 27) w = 11.40;
+                else if (e == 28) w = 11.00;
+                else if (e <= 30) w = 15.20;
+                else if (e <= 32) w = 13.60;
+                else if (e <= 36) w = 5.50;
+                else if (e <= 38) w = 4.00;
+                else if (e <= 46) w = 3.10;
+                else              w = 2.10;
+                if (empties >= 23) {
+                    if (e <= 18)                 w = 0.01;
+                    else if (e == 19 || e == 20) w = 0.05;
+                    else if (e == 21 || e == 22) w = 0.10;
+                } else if (empties >= 21) {
+                    if (e <= 18)                 w = 0.04;
+                    else if (e == 19 || e == 20) w = 0.85;
+                }
+                return w;
+            }
+            // V46 (v17_clock == 8): Autopsy #473 8.0.0 Clock Reinvestment — deploys unused ~9.7% clock (~95-96%, <=98%)
+            // into emp=29..36 (10/21 flips!) + emp=23..26 + safe emp=19..22 reserve (zero panic timeouts)!
+            if (cfg_.v17_clock == 8 && cfg_.use_solver) {
+                double w;
+                if (e <= 12)      w = 0.005;
+                else if (e <= 14) w = 0.015;
+                else if (e <= 16) w = 0.04;
+                else if (e <= 18) w = 0.25;
+                else if (e <= 20) w = 1.50;
+                else if (e <= 22) w = 2.80;
+                else if (e == 23) w = 5.40;
+                else if (e == 24) w = 6.20;
+                else if (e == 25) w = 7.20;
+                else if (e == 26) w = 7.80;
+                else if (e == 27) w = 9.80;
+                else if (e == 28) w = 9.40;
+                else if (e <= 30) w = 9.60;
+                else if (e <= 36) w = 3.85;
+                else if (e <= 38) w = 3.40;
+                else if (e <= 46) w = 1.85;
+                else              w = 1.35;
+                if (empties >= 27) {
+                    if (e <= 18)                 w = 0.01;
+                    else if (e == 19 || e == 20) w = 0.06;
+                    else if (e == 21 || e == 22) w = 0.28;
+                    else if (e == 23 || e == 24) w = 1.65;
+                    else if (e == 25 || e == 26) w = 3.10;
+                } else if (empties >= 25) {
+                    if (e <= 18)                 w = 0.01;
+                    else if (e == 19 || e == 20) w = 0.09;
+                    else if (e == 21 || e == 22) w = 0.40;
+                    else if (e == 23 || e == 24) w = 2.30;
+                } else if (empties >= 23) {
+                    if (e <= 18)                 w = 0.02;
+                    else if (e == 19 || e == 20) w = 0.16;
+                    else if (e == 21 || e == 22) w = 0.55;
+                } else if (empties >= 21) {
+                    if (e <= 18)                 w = 0.06;
+                    else if (e == 19 || e == 20) w = 0.55;
+                }
+                return w;
+            }
             // V28 (v17_clock == 6): EG-d20 Phase-Matched Clock (#240/#243) — Gate 28A (38.28%) & Gate 29D (36.72% / 31L) winner!
             // V29 (v17_clock >= 7): Option B variant (0.75x e=23..26 lookahead discount + res=14ms + safety=0.995)
             if (cfg_.v17_clock >= 6 && cfg_.use_solver) {
@@ -1330,28 +1536,40 @@ public:
         double eff_input = ((cfg_.fix_end_clock || cfg_.hetero_overlap) && cfg_.use_solver && empties >= 19)
                            ? std::max(0.10, input_ms - 3.5) : input_ms;
         if (cfg_.v17_clock >= 2 && cfg_.use_solver && empties >= 19) {
-            // V17.4 (clk=2: 22ms) / V20 (clk=3: 12ms) / V21 (clk=4: 14ms) / V22 (clk=5: 12ms) / V28 (clk=6: 18ms) / V29 (clk=7: 14ms)
-            double res = (cfg_.v17_clock >= 7)
-                         ? ((empties >= 23) ? 14.0 : ((empties >= 21) ? 7.0 : 3.0))
-                         : ((cfg_.v17_clock == 6)
-                            ? ((empties >= 23) ? 18.0 : ((empties >= 21) ? 8.0 : 3.5))
-                            : ((cfg_.v17_clock == 5)
-                               ? ((empties >= 23) ? 12.0 : ((empties >= 21) ? 4.5 : 2.0))
-                               : ((cfg_.v17_clock == 4)
-                                  ? ((empties >= 23) ? 14.0 : ((empties >= 21) ? 4.5 : 2.0))
-                                  : ((cfg_.v17_clock == 3)
-                                     ? ((empties >= 23) ? 12.0 : ((empties >= 21) ? 5.0 : 2.5))
-                                     : ((empties >= 23) ? 22.0 : ((empties >= 21) ? 8.0 : 3.5))))));
+            // V17.4..V46 (clk=2..8) / V55 (clk=9: MPC_DEPTH=22 reserve 52ms@>=23, 16ms@21-22, 3.5ms@19-20)
+            double res = (cfg_.v17_clock == 10)
+                         ? ((empties >= 25) ? std::min(input_ms * 0.40, 28.0) : ((empties >= 23) ? std::min(input_ms * 0.34, 24.0) : ((empties >= 21) ? std::min(input_ms * 0.32, 13.0) : std::min(input_ms * 0.20, 3.0))))
+                         : ((cfg_.v17_clock == 9)
+                         ? ((empties >= 23) ? std::min(input_ms * 0.54, 52.0) : ((empties >= 21) ? std::min(input_ms * 0.35, 16.0) : std::min(input_ms * 0.20, 3.5)))
+                         : ((cfg_.v17_clock == 8)
+                            ? ((empties >= 23) ? 18.0 : ((empties >= 21) ? 10.0 : 5.0))
+                            : ((cfg_.v17_clock >= 7)
+                               ? ((empties >= 23) ? 14.0 : ((empties >= 21) ? 7.0 : 3.0))
+                               : ((cfg_.v17_clock == 6)
+                                  ? ((empties >= 23) ? 18.0 : ((empties >= 21) ? 8.0 : 3.5))
+                                  : ((cfg_.v17_clock == 5)
+                                     ? ((empties >= 23) ? 12.0 : ((empties >= 21) ? 4.5 : 2.0))
+                                     : ((cfg_.v17_clock == 4)
+                                        ? ((empties >= 23) ? 14.0 : ((empties >= 21) ? 4.5 : 2.0))
+                                        : ((cfg_.v17_clock == 3)
+                                           ? ((empties >= 23) ? 12.0 : ((empties >= 21) ? 5.0 : 2.5))
+                                           : ((empties >= 23) ? 22.0 : ((empties >= 21) ? 8.0 : 3.5)))))))));
             double spendable = std::max(0.5, input_ms - res);
             double eff_in = (empties >= 23 && cfg_.mid_boost != 1.0) ? (spendable * cfg_.mid_boost) : spendable;
             double alloc = eff_in * (w_cur / w_rem) * safety;
-            double cmax = (cfg_.v17_clock >= 6)
-                          ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.90 : ((empties <= 26) ? 0.76 : ((empties <= 28) ? 0.70 : ((empties <= 30) ? 0.50 : 0.38))))))
-                          : ((cfg_.v17_clock == 5)
-                             ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.95 : ((empties <= 26) ? 0.74 : ((empties == 27) ? 0.66 : ((empties == 28) ? 0.52 : 0.42))))))
-                             : ((cfg_.v17_clock == 4)
-                                ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.95 : ((empties <= 26) ? 0.65 : ((empties == 27) ? 0.60 : 0.38)))))
-                                : ((empties <= 20) ? 0.75 : ((empties <= 22) ? 0.72 : ((empties <= 24) ? 0.90 : ((empties <= 26) ? 0.70 : 0.58))))));
+            double cmax = (cfg_.v17_clock == 10)
+                          ? ((empties <= 20) ? 0.92 : ((empties <= 22) ? 0.86 : ((empties <= 24) ? 0.96 : ((empties <= 26) ? 0.64 : ((empties <= 28) ? 0.58 : ((empties <= 30) ? 0.54 : 0.44))))))
+                          : ((cfg_.v17_clock == 9)
+                          ? ((empties <= 20) ? 0.92 : ((empties <= 22) ? 0.86 : ((empties <= 24) ? 0.95 : ((empties <= 26) ? 0.60 : ((empties <= 28) ? 0.56 : ((empties <= 30) ? 0.52 : 0.42))))))
+                          : ((cfg_.v17_clock == 8)
+                             ? ((empties <= 20) ? 0.85 : ((empties <= 22) ? 0.82 : ((empties <= 24) ? 0.90 : ((empties <= 26) ? 0.78 : ((empties <= 28) ? 0.68 : ((empties <= 30) ? 0.58 : 0.44))))))
+                             : ((cfg_.v17_clock >= 6)
+                                ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.90 : ((empties <= 26) ? 0.76 : ((empties <= 28) ? 0.70 : ((empties <= 30) ? 0.50 : 0.38))))))
+                             : ((cfg_.v17_clock == 5)
+                                ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.95 : ((empties <= 26) ? 0.74 : ((empties == 27) ? 0.66 : ((empties == 28) ? 0.52 : 0.42))))))
+                                : ((cfg_.v17_clock == 4)
+                                   ? ((empties <= 20) ? 0.80 : ((empties <= 22) ? 0.78 : ((empties <= 24) ? 0.95 : ((empties <= 26) ? 0.65 : ((empties == 27) ? 0.60 : 0.38)))))
+                                   : ((empties <= 20) ? 0.75 : ((empties <= 22) ? 0.72 : ((empties <= 24) ? 0.90 : ((empties <= 26) ? 0.70 : 0.58)))))))));
             alloc = std::min(alloc, spendable * cmax);
             alloc = std::min(alloc, input_ms * 0.96);
             return std::max(0.03, alloc);
@@ -1399,10 +1617,10 @@ public:
             cur_alpha_mm_ = 0.45f + t_mm * (0.78f - 0.45f);
             cur_root_mm_  = 0.45f + t_mm * (0.75f - 0.45f);
         } else if (cfg_.alpha_mm_end >= 0.0f && empties <= 29) {
-            // V22 (Carbon): explicit tactical minimax ramp from alpha_mm at emp=29 up to alpha_mm_end at emp<=23!
+            // V22/V53: explicit tactical minimax ramp from alpha_mm at emp=29 up to alpha_mm_end at emp<=23 (+ optional root_mm_end!)
             float t_e = std::max(0.0f, std::min(1.0f, (29.0f - (float)empties) * (1.0f / 6.0f)));
             cur_alpha_mm_ = cfg_.alpha_mm + t_e * (cfg_.alpha_mm_end - cfg_.alpha_mm);
-            cur_root_mm_  = cfg_.root_mm;
+            cur_root_mm_  = (cfg_.root_mm_end >= 0.0f) ? (cfg_.root_mm + t_e * (cfg_.root_mm_end - cfg_.root_mm)) : cfg_.root_mm;
         } else if (cfg_.v15_endmcts && empties <= 28) {
             // Carbon Rank #3: ramp minimax blend ONLY in emp<=28 so proved endgame refutations aren't diluted 86% by Q_mean!
             float t_e = std::max(0.0f, std::min(1.0f, (29.0f - (float)empties) * (1.0f / 6.0f)));
@@ -1604,17 +1822,30 @@ public:
             // V28 (#244): route emp=18 through solve_mpc() progressive lvl=3 -> lvl=7 exact ladder!
             bool use_mpc_here = (!direct_exact && empties > 17 && empties <= eff_mpc_depth);
             auto calc_mpc_frac = [&]() -> double {
-                return cfg_.v11_clock ? 0.90
-                     : ((empties <= 22) ? ((cfg_.v17_clock >= 6) ? 0.90 : 0.88)
+                double base_f = cfg_.v11_clock ? 0.90
+                     : ((empties <= 22) ? ((cfg_.v17_clock >= 9) ? 0.94 : ((cfg_.v17_clock >= 6) ? 0.90 : 0.88))
                      : ((empties >= 26 && cfg_.solver_frac > 0.0f) ? (double)cfg_.solver_frac
                      : ((cfg_.v17_clock >= 6) ? ((empties >= 27) ? 0.86 : 0.88)
                      : ((cfg_.v17_clock == 5) ? 0.88
                      : ((cfg_.v17_clock == 4 && empties >= 26) ? 0.78
                      : ((cfg_.v17_clock == 4 && empties <= 25) ? 0.88 : 0.84))))));
+                if (cfg_.mpc_cap_frac > 0.0f && empties >= 25) {
+                    // V46: Cap solve_mpc slice at emp=25..28 so MCTS always gets a real budget (35-58%) on timeout!
+                    double cap = (double)cfg_.mpc_cap_frac;
+                    double e_cap = (empties == 25) ? std::min(0.68, cap + 0.08)
+                                 : ((empties <= 27) ? cap : std::max(0.32, cap - 0.13));
+                    base_f = std::min(base_f, e_cap);
+                }
+                return base_f;
             };
             double solver_ms;
             if (use_mpc_here) {
                 solver_ms = rem_ms * calc_mpc_frac();
+                if (cfg_.v17_clock >= 8 && empties <= 20 && input_ms >= 9.0) {
+                    solver_ms = std::min(input_ms * 0.90, std::max(solver_ms, 4.5));
+                }
+            } else if (cfg_.v17_clock >= 8 && empties <= 18) {
+                solver_ms = std::min(input_ms * 0.92, std::max(rem_ms * 0.92, (empties <= 16) ? 2.0 : 3.0));
             } else if (cfg_.v17_clock >= 6 && empties <= 16) {
                 // V28 (#244): strict >=2.0ms floor at emp<=16 so exact MTD(f) NEVER aborts at 0.7ms!
                 solver_ms = std::min(input_ms * 0.92, std::max(rem_ms * 0.92, 2.0));
@@ -1635,6 +1866,9 @@ public:
                 int max_lvl = (cfg_.mpc3_cap && empties >= 22) ? 3 : 7;
                 int eff_min_lvl = (cfg_.mpc_lvl2_min_emp > 0 && empties < cfg_.mpc_lvl2_min_emp)
                                   ? std::max(3, cfg_.mpc_min_lvl) : cfg_.mpc_min_lvl;
+                if (cfg_.mpc_anytime_24 && empties >= 24) {
+                    eff_min_lvl = std::min(eff_min_lvl, 2);
+                }
                 auto sr = use_mpc_here
                           ? solver_.solve_mpc(P, O, solver_ms, hint_score, hint_move, eff_min_lvl, max_lvl)
                           : solver_.solve(P, O, solver_ms, hint_score, hint_move);
@@ -1656,7 +1890,8 @@ public:
                 int c_lo[64], c_hi[64];
                 bool c_has[64] = {false};
                 int any_b = 0;
-                const bool need_end_fb = (empties <= 20 && remaining_ms(deadline) < 2.0);
+                const bool need_end_fb = (empties <= 20 && remaining_ms(deadline) < 2.0) ||
+                                         ((cfg_.v17_clock >= 8 || cfg_.mpc_anytime_24) && empties <= 22 && remaining_ms(deadline) < 3.0);
                 if (cfg_.hetero_tt_fb || need_end_fb) {
                     if (cfg_.hetero_tt_fb) seq_solver_timed_out = true;
                     const int tt_min_lvl = std::max(2, std::min(3, cfg_.mpc_min_lvl));
@@ -1877,10 +2112,10 @@ public:
                                       empties >= cfg_.topk_lo && empties <= cfg_.topk_hi &&
                                       empties > eff_mpc_depth && empties > eff_solver_depth &&
                                       budget_ms >= 22.0 && popcnt64(moves) > cfg_.topk_verify);
-        // V24 Bimodal-Fork Top-2/3 Terminal MPC Solver at emp=28..fork_solve_emp (MCTS first -> solve_fork_mpc ONLY on forks!)
+        // V24/V52 Bimodal-Fork Top-2/3 Terminal MPC Solver at emp=23..fork_solve_emp (MCTS first -> solve_fork_mpc ONLY on forks!)
         const bool run_fork_solve = (!run_hetero_here && !run_topk_verify && cfg_.fork_solve_emp > 0 && cfg_.use_solver &&
                                      empties > eff_mpc_depth && empties > eff_solver_depth &&
-                                     empties >= 28 && empties <= cfg_.fork_solve_emp &&
+                                     empties >= 23 && empties <= cfg_.fork_solve_emp &&
                                      popcnt64(moves) >= 2 && budget_ms >= 15.0);
         const auto total_deadline_topk = deadline;
         double mcts_phase_budget_ms = budget_ms;
@@ -1888,16 +2123,35 @@ public:
             mcts_phase_budget_ms = std::max(8.0, budget_ms * (double)std::max(0.25f, std::min(0.75f, cfg_.topk_mcts_frac)));
             deadline = t0 + std::chrono::microseconds((int64_t)(mcts_phase_budget_ms * 1000.0));
         } else if (run_fork_solve) {
-            mcts_phase_budget_ms = std::min(budget_ms, 38.0);
+            mcts_phase_budget_ms = (empties <= 26) ? std::max(10.0, std::min(budget_ms * 0.65, 28.0))
+                                                   : std::min(budget_ms, 38.0);
             deadline = t0 + std::chrono::microseconds((int64_t)(mcts_phase_budget_ms * 1000.0));
         }
 
         // V9/V17.4 Dynamic Clock bounds (V17_CLOCK>=2 enforces hard endgame reserve on panic extension too!)
         const bool allow_dyn = !run_topk_verify && cfg_.dyn_clock && cfg_.use_solver && empties >= 23 && budget_ms >= 15.0;
         double max_ext_ms;
-        if (cfg_.v17_clock >= 6 && cfg_.use_solver) {
-            // V28 (clk=6: >=18ms) / V29 (clk=7: >=14ms): Protect emp=27..28 (~160ms), emp=23..26 (~50ms), & emp<=22 from upstream panic steals!
-            double res_ext = (empties == 26) ? 45.0 : ((empties == 27) ? 70.0 : ((empties == 28) ? 75.0 : ((empties >= 23) ? ((cfg_.v17_clock >= 7) ? 16.0 : 20.0) : ((cfg_.v17_clock >= 7) ? 7.0 : 8.0))));
+        if (cfg_.v17_clock == 10 && cfg_.use_solver) {
+            // V57 (clk=10): Golden-Peak MPC_DEPTH=24 dynamic clock panic-extension guard!
+            double res_ext = (empties >= 27) ? std::min(input_ms * 0.46, 108.0)
+                           : ((empties >= 25) ? std::min(input_ms * 0.46, 70.0)
+                           : ((empties >= 23) ? std::min(input_ms * 0.34, 24.0) : 13.0));
+            double spendable_ext = std::max(0.5, input_ms - res_ext);
+            double ext_cap = (empties <= 24) ? 0.96 : ((empties <= 26) ? 0.68 : ((empties <= 28) ? 0.62 : ((empties <= 30) ? 0.54 : 0.44)));
+            max_ext_ms = std::min(budget_ms * 1.30, spendable_ext * ext_cap);
+        } else if (cfg_.v17_clock == 9 && cfg_.use_solver) {
+            // V55 (clk=9): Hard-protect downstream MCTS (25-26, 23-24) AND emp=19..22 exact-solve reserve during panic extensions!
+            double res_ext = (empties >= 27) ? std::min(input_ms * 0.55, 136.0)
+                           : ((empties >= 25) ? std::min(input_ms * 0.58, 92.0)
+                           : ((empties >= 23) ? std::min(input_ms * 0.54, 52.0) : 16.0));
+            double spendable_ext = std::max(0.5, input_ms - res_ext);
+            double ext_cap = (empties <= 24) ? 0.95 : ((empties <= 26) ? 0.68 : ((empties <= 28) ? 0.62 : ((empties <= 30) ? 0.54 : 0.44)));
+            max_ext_ms = std::min(budget_ms * 1.30, spendable_ext * ext_cap);
+        } else if (cfg_.v17_clock >= 6 && cfg_.use_solver) {
+            // V28/V29/V53: When dyn_clock_v53=1 and eff_mpc_depth<=22, drop stale MPC-d28 reserves (75/70/45 -> 18ms) so emp=26..28 forks spend banked clock!
+            double res_ext = (cfg_.dyn_clock_v53 && eff_mpc_depth <= 22 && empties >= 23 && empties <= 28)
+                             ? ((cfg_.v17_clock >= 7) ? 16.0 : 18.0)
+                             : ((empties == 26) ? 45.0 : ((empties == 27) ? 70.0 : ((empties == 28) ? 75.0 : ((empties >= 23) ? ((cfg_.v17_clock >= 7) ? 16.0 : 20.0) : ((cfg_.v17_clock >= 7) ? 7.0 : 8.0)))));
             double spendable_ext = std::max(0.5, input_ms - res_ext);
             double ext_cap = (empties <= 24) ? 0.92 : ((empties <= 26) ? 0.78 : ((empties <= 28) ? 0.72 : ((empties <= 30) ? 0.52 : 0.42)));
             max_ext_ms = std::min(budget_ms * 1.35, spendable_ext * ext_cap);
@@ -2444,7 +2698,8 @@ public:
             if (!eval_root_top2(rvis, tot_v, v1, v2, i1, i2, best_q_i, q1, q2, qb1, qb2)) return false;
             if (rvis < 2000 || tot_v < (use_dual ? 6000 : 3000)) return false;
             if (cfg_.v17_clock >= 4) {
-                return (i1 == best_q_i) && ((double)v1 >= 0.88 * (double)tot_v) && ((double)v2 <= 0.08 * (double)tot_v) && ((q1 - q2) >= 0.35);
+                const double easy_q = (cfg_.dyn_clock_v53 && cfg_.win_weight >= 0.50f) ? 0.48 : 0.35;
+                return (i1 == best_q_i) && ((double)v1 >= 0.88 * (double)tot_v) && ((double)v2 <= 0.08 * (double)tot_v) && ((q1 - q2) >= easy_q);
             }
             return (i1 == best_q_i) && ((double)v1 >= 0.78 * (double)tot_v) && ((double)v2 <= 0.14 * (double)tot_v) && ((q1 - q2) >= 0.22);
         };
@@ -2761,9 +3016,10 @@ public:
                             (i1 != best_q_i || (qb2 > -1e8 && std::abs(qb1 - qb2) <= 0.12)));
             double elapsed_now = elapsed_since_ms(t0);
             double rem_game_ms = input_ms - elapsed_now;
-            double end_res_ms = (empties <= 28) ? 95.0 : 120.0;
+            double end_res_ms = (empties <= 24) ? 18.0 : ((empties <= 26) ? 35.0 : ((empties <= 28) ? 95.0 : 120.0));
+            double min_avail  = (empties <= 26) ? 10.0 : 45.0;
             double avail_ms = rem_game_ms - end_res_ms;
-            if (is_fork && avail_ms >= 45.0) {
+            if (is_fork && avail_ms >= min_avail) {
                 int32_t p_cidx[64];
                 if (use_dual) {
                     for (int s = 0; s < 64; ++s) p_cidx[s] = -1;
@@ -2824,8 +3080,10 @@ public:
                         fork_mask |= (1ULL << cands[i].sq);
                     }
                     if (popcnt64(fork_mask) >= 2) {
-                        double fork_ms = std::min({110.0, 45.0 + fork_bank_ms_, avail_ms * 0.85, rem_game_ms * 0.55});
-                        double used_bank = std::max(0.0, fork_ms - 45.0);
+                        double fork_cap = (empties <= 24) ? 22.0 : ((empties <= 26) ? 32.0 : 110.0);
+                        double fork_base = (empties <= 26) ? 22.0 : 45.0;
+                        double fork_ms = std::min({fork_cap, fork_base + fork_bank_ms_, avail_ms * 0.85, rem_game_ms * 0.55});
+                        double used_bank = std::max(0.0, fork_ms - fork_base);
                         fork_bank_ms_ = std::max(0.0, fork_bank_ms_ - used_bank);
                         int hs = std::max(-64, std::min(64, (int)std::lround(stats.score_disc)));
                         int hm = (stats.best_move >= 0 && ((fork_mask >> stats.best_move) & 1ULL)) ? stats.best_move : cands[0].sq;
@@ -3241,6 +3499,7 @@ private:
         auto matches = [&](int32_t idx) {
             return idx >= 0 && idx < nodes_size_ &&
                    (hot_[idx].visits > 0 || (hot_[idx].flags & F_EXPANDED)) &&
+                   (!(hot_[idx].flags & (F_TERMINAL | F_EXACT_VAL)) || hot_[idx].num_children > 0) &&
                    boards_[idx].P == P && boards_[idx].O == O;
         };
         if (matches(root_idx_)) return root_idx_;
@@ -3353,6 +3612,7 @@ private:
             ch.prior = (sum_q > 0) ? ((float)e.prob_q[k] * inv_s) : inv_s;
             ch.first_child = -1; ch.parent = idx;
             ch.num_children = 0; ch.flags = 0; ch.best_mm_ci = -1;
+            ch.raw_v_q = 0; ch.w2_sum = 0.0f;
             mdata[cidx].move = (int8_t)sq; mdata[cidx].exact_disc = 0;
         }
         hdata[idx].first_child = first;
@@ -3462,6 +3722,19 @@ private:
         float parent_q = (parent.visits > 0)
                          ? (parent.w_sum * ((parent.visits <= 256) ? inv_f_[parent.visits] : (1.0f / (float)parent.visits)))
                          : 0.0f;
+        if (cfg_.dyn_cpuct && parent.visits > 1) {
+            constexpr float prior_sd = 0.40f;
+            constexpr float var_prior = prior_sd * prior_sd;
+            constexpr float pwt = 2.0f;
+            float nv = (float)parent.visits;
+            float q2 = parent_q * parent_q;
+            float inv_nv = (parent.visits <= 256) ? inv_f_[parent.visits] : (1.0f / nv);
+            float u2_avg = std::max(parent.w2_sum * inv_nv, q2);
+            float var = (var_prior * pwt + (u2_avg - q2) * nv) / (pwt + nv - 1.0f);
+            float stdev = sqrtf(std::max(0.0f, var));
+            float stdev_fac = 1.0f + cfg_.cpuct_stdev_scale * (stdev * (1.0f / prior_sd) - 1.0f);
+            cpuct *= std::max(0.5f, std::min(2.0f, stdev_fac));
+        }
         const HotNode* __restrict children = hot_.data() + first;
         float fpu;
         if (cfg_.dyn_fpu > 0.0f) {
@@ -3469,7 +3742,25 @@ private:
             for (int i = 0; i < n; ++i) {
                 if (children[i].visits > 0) vp += children[i].prior;
             }
-            fpu = parent_q - cfg_.dyn_fpu * sqrtf(vp);
+            if (cfg_.kfpu_raw) {
+                float vpc = std::min(1.0f, vp);
+                float avg_w = vpc * vpc;
+                float raw_v = (float)parent.raw_v_q * (1.0f / 127.0f);
+                float base_u = avg_w * parent_q + (1.0f - avg_w) * raw_v;
+                fpu = base_u - cfg_.dyn_fpu * sqrtf(vpc);
+            } else {
+                fpu = parent_q - cfg_.dyn_fpu * sqrtf(vp);
+            }
+        } else if (cfg_.kfpu_raw) {
+            float vp = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                if (children[i].visits > 0) vp += children[i].prior;
+            }
+            float vpc = std::min(1.0f, vp);
+            float avg_w = vpc * vpc;
+            float raw_v = (float)parent.raw_v_q * (1.0f / 127.0f);
+            float base_u = avg_w * parent_q + (1.0f - avg_w) * raw_v;
+            fpu = base_u - cfg_.fpu_reduction * sqrtf(vpc);
         } else {
             fpu = parent_q - cfg_.fpu_reduction;
         }
@@ -3805,7 +4096,9 @@ private:
                 in_flight_[cur] -= dec;
             }
             if (nd.flags & F_EXACT_VAL) v = exact_disc_to_value_at(meta_[cur].exact_disc, cur);
+            if (cur == leaf && nd.visits == 0 && cfg_.kfpu_raw) nd.raw_v_q = encode_raw_v_q7(v);
             nd.visits += add_v; nd.w_sum += (float)add_v * v;
+            if (cfg_.dyn_cpuct) nd.w2_sum += (float)add_v * v * v;
             if (cur == leaf) {
                 if (!(nd.flags & F_ONEPLY_SEEDED)) nd.mm_val = leaf_v;
             } else if ((nd.flags & F_EXPANDED) && nd.num_children > 0) {
@@ -3885,6 +4178,10 @@ private:
                         if (all_exact && best_ex > -100) {
                             mark_exact(cur, (int8_t)best_ex, false);
                             nd.mm_val = exact_disc_to_value_at(best_ex, cur); nd.best_mm_ci = (int8_t)best_conf_ci; v = nd.mm_val;
+                            if (cfg_.dag_exact && cfg_.use_dag_tt && cfg_.use_solver) {
+                                int c_emp = 64 - popcnt64(boards_[cur].P | boards_[cur].O);
+                                if (c_emp <= 16) dag_tt_.store_exact(boards_[cur].P, boards_[cur].O, (int8_t)best_ex);
+                            }
                         } else if (best_ex > 0) {
                             float win_v = exact_disc_to_value(best_ex);
                             nd.flags |= F_EXACT_WIN; // V9 fix: proved win for cur -> proved loss for parent!
@@ -3935,6 +4232,10 @@ private:
                     if (all_exact && best_ex > -100) {
                         mark_exact(cur, (int8_t)best_ex, false);
                         nd.mm_val = exact_disc_to_value_at(best_ex, cur); nd.best_mm_ci = (int8_t)best_conf_ci; v = nd.mm_val;
+                        if (allow_dag_store && cfg_.dag_exact && cfg_.use_dag_tt && cfg_.use_solver) {
+                            int c_emp = 64 - popcnt64(boards_[cur].P | boards_[cur].O);
+                            if (c_emp <= 16) dag_tt_.store_exact(boards_[cur].P, boards_[cur].O, (int8_t)best_ex);
+                        }
                     } else if (best_ex > 0) {
                         float win_v = exact_disc_to_value(best_ex);
                         nd.flags |= F_EXACT_WIN; // V9 (Carbon) fix: proved win for cur -> proved loss for parent!
@@ -3983,6 +4284,7 @@ private:
             if (remove_vl && cur != root_idx_ && in_flight_[cur] > 0) in_flight_[cur]--;
             if (nd.flags & F_EXACT_VAL) v = exact_disc_to_value_at(meta_[cur].exact_disc, cur);
             nd.visits++; nd.w_sum += v;
+            if (cfg_.dyn_cpuct) nd.w2_sum += v * v;
             if ((nd.flags & F_EXPANDED) && nd.num_children > 0) {
                 int32_t fc = nd.first_child;
                 if (cfg_.mm_mode == 0) {
@@ -4051,6 +4353,10 @@ private:
                         if (all_exact && best_ex > -100) {
                             mark_exact(cur, (int8_t)best_ex, false);
                             nd.mm_val = exact_disc_to_value_at(best_ex, cur); nd.best_mm_ci = (int8_t)best_conf_ci; v = nd.mm_val;
+                            if (cfg_.dag_exact && cfg_.use_dag_tt && cfg_.use_solver) {
+                                int c_emp = 64 - popcnt64(boards_[cur].P | boards_[cur].O);
+                                if (c_emp <= 16) dag_tt_.store_exact(boards_[cur].P, boards_[cur].O, (int8_t)best_ex);
+                            }
                         } else if (best_ex > 0) {
                             float win_v = exact_disc_to_value(best_ex);
                             nd.flags |= F_EXACT_WIN;
@@ -4107,6 +4413,7 @@ private:
                     if (nd.flags & F_EXACT_VAL) v = exact_disc_to_value_at(mdata[cur].exact_disc, cur);
                     nd.visits += add_v;
                     nd.w_sum += f_add * v;
+                    if (cfg_.dyn_cpuct) nd.w2_sum += f_add * v * v;
                     path[plen++] = cur;
                     if (cur == root_idx_) break;
                     cur = nd.parent;
@@ -4205,6 +4512,10 @@ private:
                     mark_exact(cur, (int8_t)best_ex, false);
                     nd.mm_val = exact_disc_to_value_at(best_ex, cur);
                     nd.best_mm_ci = (int8_t)best_conf_ci;
+                    if (cfg_.dag_exact && cfg_.use_dag_tt && cfg_.use_solver) {
+                        int c_emp = 64 - popcnt64(bdata[cur].P | bdata[cur].O);
+                        if (c_emp <= 16) dag_tt_.store_exact(bdata[cur].P, bdata[cur].O, (int8_t)best_ex);
+                    }
                 } else if (best_ex > 0) {
                     float win_v = exact_disc_to_value(best_ex);
                     nd.flags |= F_EXACT_WIN;
@@ -4284,7 +4595,7 @@ private:
         W.cache_hits.clear();
         W.dup_paths.clear();
         W.att = 0; W.dups = 0;
-        const int inline_ex = (cfg_.fast_leaf_exact > 0 && cur_root_empties_ <= 30) ? std::min(cfg_.fast_leaf_exact, 6) : 0;
+        const int inline_ex = (cfg_.use_solver && cfg_.fast_leaf_exact > 0 && cur_root_empties_ <= 30) ? std::min(cfg_.fast_leaf_exact, 7) : 0;
         const HotNode* __restrict hdata = hot_.data();
         int32_t* __restrict inf_data = in_flight_.data();
         uint8_t* __restrict q_data = queued_.data();
@@ -4423,13 +4734,21 @@ private:
 
             uint64_t lP, lO;
             materialize_leaf_board(cur, lP, lO);
-            if (inline_ex > 0) {
+            if (cur != root_idx_ && cfg_.use_solver) {
                 int lemp = 64 - popcnt64(lP | lO);
-                if (lemp <= inline_ex) {
+                if (inline_ex > 0 && lemp <= inline_ex) {
                     int sc = fast_exact_le6(lP, lO, -64, 64, lemp, false);
                     W.exact_leaves.push_back({cur, (int8_t)sc});
                     consec_dups = 0;
                     continue;
+                }
+                if (cfg_.dag_exact && cfg_.use_dag_tt && lemp <= 16) {
+                    int8_t tt_disc = 0;
+                    if (dag_tt_.probe_exact(lP, lO, tt_disc)) {
+                        W.exact_leaves.push_back({cur, tt_disc});
+                        consec_dups = 0;
+                        continue;
+                    }
                 }
             }
             uint64_t lhash = hash_pos_tb(lP, lO);
@@ -4531,6 +4850,18 @@ private:
         float cpuct = cpuct_base + 0.18f * fast_log1pf_tb((float)N_parent * (1.0f / 1200.0f));
         float sqrt_n = sqrtf((float)N_parent + 1.0f);
         float parent_q = (parent.visits > 0) ? (parent.w_sum / (float)parent.visits) : 0.0f;
+        if (cfg_.dyn_cpuct && parent.visits > 1) {
+            constexpr float prior_sd = 0.40f;
+            constexpr float var_prior = prior_sd * prior_sd;
+            constexpr float pwt = 2.0f;
+            float nv = (float)parent.visits;
+            float q2 = parent_q * parent_q;
+            float u2_avg = std::max(parent.w2_sum / nv, q2);
+            float var = (var_prior * pwt + (u2_avg - q2) * nv) / (pwt + nv - 1.0f);
+            float stdev = sqrtf(std::max(0.0f, var));
+            float stdev_fac = 1.0f + cfg_.cpuct_stdev_scale * (stdev * (1.0f / prior_sd) - 1.0f);
+            cpuct *= std::max(0.5f, std::min(2.0f, stdev_fac));
+        }
         const HotNode* children = hot_.data() + first;
         float fpu;
         if (cfg_.dyn_fpu > 0.0f) {
@@ -4538,7 +4869,25 @@ private:
             for (int i = 0; i < n; ++i) {
                 if (children[i].visits > 0) vp += children[i].prior;
             }
-            fpu = parent_q - cfg_.dyn_fpu * sqrtf(vp);
+            if (cfg_.kfpu_raw) {
+                float vpc = std::min(1.0f, vp);
+                float avg_w = vpc * vpc;
+                float raw_v = (float)parent.raw_v_q * (1.0f / 127.0f);
+                float base_u = avg_w * parent_q + (1.0f - avg_w) * raw_v;
+                fpu = base_u - cfg_.dyn_fpu * sqrtf(vpc);
+            } else {
+                fpu = parent_q - cfg_.dyn_fpu * sqrtf(vp);
+            }
+        } else if (cfg_.kfpu_raw) {
+            float vp = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                if (children[i].visits > 0) vp += children[i].prior;
+            }
+            float vpc = std::min(1.0f, vp);
+            float avg_w = vpc * vpc;
+            float raw_v = (float)parent.raw_v_q * (1.0f / 127.0f);
+            float base_u = avg_w * parent_q + (1.0f - avg_w) * raw_v;
+            fpu = base_u - cfg_.fpu_reduction * sqrtf(vpc);
         } else {
             fpu = parent_q - cfg_.fpu_reduction;
         }
@@ -4603,7 +4952,7 @@ private:
         W.cache_hits.clear();
         W.dup_paths.clear();
         W.att = 0; W.dups = 0;
-        const int inline_ex = (cfg_.fast_leaf_exact > 0 && cur_root_empties_ <= 30) ? std::min(cfg_.fast_leaf_exact, 6) : 0;
+        const int inline_ex = (cfg_.use_solver && cfg_.fast_leaf_exact > 0 && cur_root_empties_ <= 30) ? std::min(cfg_.fast_leaf_exact, 7) : 0;
         HotNode* __restrict hdata = hot_.data();
         int32_t* __restrict inf_data = in_flight_.data();
         uint8_t* __restrict q_data = queued_.data();
@@ -4691,13 +5040,21 @@ private:
 
             uint64_t lP, lO;
             materialize_leaf_board(cur, lP, lO);
-            if (inline_ex > 0) {
+            if (cur != root_idx_ && cfg_.use_solver) {
                 int lemp = 64 - popcnt64(lP | lO);
-                if (lemp <= inline_ex) {
+                if (inline_ex > 0 && lemp <= inline_ex) {
                     int sc = fast_exact_le6(lP, lO, -64, 64, lemp, false);
                     W.exact_leaves.push_back({cur, (int8_t)sc});
                     consec_dups = 0;
                     continue;
+                }
+                if (cfg_.dag_exact && cfg_.use_dag_tt && lemp <= 16) {
+                    int8_t tt_disc = 0;
+                    if (dag_tt_.probe_exact(lP, lO, tt_disc)) {
+                        W.exact_leaves.push_back({cur, tt_disc});
+                        consec_dups = 0;
+                        continue;
+                    }
                 }
             }
             uint64_t lhash = hash_pos_tb(lP, lO);
@@ -4848,6 +5205,9 @@ private:
                     int32_t leaf = ex.leaf;
                     qdata[leaf] = 0;
                     mark_exact(leaf, ex.exact_disc, true);
+                    if (cfg_.dag_exact && cfg_.use_dag_tt && cfg_.use_solver) {
+                        dag_tt_.store_exact(bdata[leaf].P, bdata[leaf].O, ex.exact_disc);
+                    }
                     int d = backup_path(leaf, exact_disc_to_value_at(ex.exact_disc, leaf), true);
                     stats.leaf_depth_sum += (uint64_t)d; stats.leaf_depth_cnt++;
                     stats.nodes++; stats.fast_ex_leaves++;
@@ -4874,9 +5234,27 @@ private:
                     } else {
                         float dag_v = 0.0f;
                         v = ch.entry->eval_v;
-                        if (cfg_.use_dag_tt && dag_tt_.probe(bdata[leaf].P, bdata[leaf].O, 16, dag_v)) {
-                            v = 0.55f * v + 0.45f * dag_v;
-                            stats.tt_hits++;
+                        if (cfg_.use_dag_tt) {
+                            if (cfg_.dag_exact) {
+                                int dag_vis = 0; bool dag_ex = false; int8_t dag_d = 0;
+                                if (dag_tt_.probe_ex(bdata[leaf].P, bdata[leaf].O, 16, dag_v, dag_vis, dag_ex, dag_d)) {
+                                    if (dag_ex && cfg_.use_solver && leaf != root_idx_) {
+                                        mark_exact(leaf, dag_d, true);
+                                        v = exact_disc_to_value_at(dag_d, leaf);
+                                    } else if (!dag_ex) {
+                                        float w_dag = 0.45f;
+                                        if (dag_vis >= 64) {
+                                            float t = std::min(1.0f, std::log2((float)dag_vis * (1.0f / 64.0f)) * 0.25f);
+                                            w_dag = 0.45f + 0.25f * t;
+                                        }
+                                        v = (1.0f - w_dag) * v + w_dag * dag_v;
+                                    }
+                                    stats.tt_hits++;
+                                }
+                            } else if (dag_tt_.probe(bdata[leaf].P, bdata[leaf].O, 16, dag_v)) {
+                                v = 0.55f * v + 0.45f * dag_v;
+                                stats.tt_hits++;
+                            }
                         }
                     }
                     int d = backup_path(leaf, v, true);
@@ -5256,7 +5634,24 @@ private:
 
             if (!pl.is_terminal && cfg_.use_dag_tt) {
                 float dag_v = 0.0f;
-                if (dag_tt_.probe(P, O, 16, dag_v)) {
+                if (cfg_.dag_exact) {
+                    int dag_vis = 0; bool dag_ex = false; int8_t dag_d = 0;
+                    if (dag_tt_.probe_ex(P, O, 16, dag_v, dag_vis, dag_ex, dag_d)) {
+                        if (dag_ex && cfg_.use_solver && pl.leaf != root_idx_) {
+                            pl.is_terminal = true;
+                            pl.exact_disc = dag_d;
+                            pl.leaf_v = exact_disc_to_value_at(dag_d, pl.leaf);
+                        } else if (!dag_ex) {
+                            float w_dag = 0.45f;
+                            if (dag_vis >= 64) {
+                                float t = std::min(1.0f, std::log2((float)dag_vis * (1.0f / 64.0f)) * 0.25f);
+                                w_dag = 0.45f + 0.25f * t;
+                            }
+                            pl.leaf_v = (1.0f - w_dag) * pl.leaf_v + w_dag * dag_v;
+                        }
+                        pl.tt_hit = true;
+                    }
+                } else if (dag_tt_.probe(P, O, 16, dag_v)) {
                     pl.leaf_v = 0.55f * pl.leaf_v + 0.45f * dag_v;
                     pl.tt_hit = true;
                 }
@@ -5345,6 +5740,8 @@ private:
                 ch.visits = 1;
                 ch.w_sum = -pl.child_q[k];
                 ch.mm_val = -pl.child_q[k];
+                ch.w2_sum = ch.w_sum * ch.w_sum;
+                ch.raw_v_q = encode_raw_v_q7(ch.w_sum);
                 if (pl.child_is_exact[k]) {
                     int8_t opp_d = (int8_t)(-pl.child_exact[k]);
                     ch.flags = (uint8_t)(F_EXPANDED | F_TERMINAL | F_EXACT_VAL | ((opp_d > 0) ? F_EXACT_WIN : 0u));
@@ -5358,6 +5755,7 @@ private:
                 bdata[cidx].O = 0ULL;
             } else {
                 ch.visits = 0; ch.w_sum = 0.0f; ch.mm_val = 0.0f; ch.flags = 0u;
+                ch.raw_v_q = 0; ch.w2_sum = 0.0f;
                 mdata[cidx].exact_disc = 0;
             }
             ch.prior = pl.priors[k];
@@ -6092,28 +6490,32 @@ private:
                     min_v_cut = std::max(std::min(cfg_.smab_vmin, max_v), min_v_cut);
                 }
             }
+            const bool protect_ex = (cfg_.dag_exact || cfg_.dyn_clock_v53 || cfg_.root_mm_end >= 0.0f);
             for (int i = 0; i < (int)r.num_children; ++i) {
                 int32_t cidx = r.first_child + i;
                 const HotNode& ch = hot_[cidx];
                 int sq = meta_[cidx].move;
-                if (sq < 0 || sq >= 64 || ch.visits < min_v_cut) continue;
+                const bool is_ex_ch = protect_ex && ((ch.flags & F_EXACT_VAL) != 0);
+                if (sq < 0 || sq >= 64 || ch.visits <= 0 || (!is_ex_ch && ch.visits < min_v_cut)) continue;
                 if (ch.flags & F_EXACT_WIN) continue; // skip proved opponent win (= our loss)
                 double q_m = -ch.w_sum / (double)ch.visits;
-                double q_mm = -ch.mm_val;
-                double bl = (1.0 - (double)cur_root_mm_) * q_m + (double)cur_root_mm_ * q_mm;
-                if (cfg_.smab_depth > 0 && max_v >= 128) {
+                double q_mm = is_ex_ch ? (double)exact_disc_to_value_at(-meta_[cidx].exact_disc, root_idx_) : (-ch.mm_val);
+                double bl = is_ex_ch ? q_mm : ((1.0 - (double)cur_root_mm_) * q_m + (double)cur_root_mm_ * q_mm);
+                if (cfg_.smab_depth > 0 && max_v >= 128 && !is_ex_ch) {
                     double q_smab = (double)(-subtree_mean_ab(cidx, cfg_.smab_depth - 1, -2.0f, 2.0f, cfg_.smab_vmin));
                     bl = (1.0 - (double)cfg_.smab_w) * bl + (double)cfg_.smab_w * q_smab;
                 }
-                if (cfg_.smab_prior > 0.0f && !(ch.flags & F_EXACT_VAL)) {
+                if (cfg_.smab_prior > 0.0f && !is_ex_ch) {
                     bl += (double)cfg_.smab_prior * std::max(-5.0, std::log((double)ch.prior + 1e-4));
                 }
-                if (cfg_.lcb_root) {
-                    bl -= (double)cfg_.lcb_c / std::sqrt((double)ch.visits);
-                } else if (cfg_.smab_minv_frac > 0.0f && cfg_.smab_depth > 0) {
-                    bl -= 0.35 / std::sqrt((double)ch.visits);
+                if (!is_ex_ch) {
+                    if (cfg_.lcb_root) {
+                        bl -= (double)cfg_.lcb_c / std::sqrt((double)ch.visits);
+                    } else if (cfg_.smab_minv_frac > 0.0f && cfg_.smab_depth > 0) {
+                        bl -= 0.35 / std::sqrt((double)ch.visits);
+                    }
                 }
-                if (bl > best_bl) { best_bl = bl; bl_sq = sq; best_q = q_m; }
+                if (bl > best_bl) { best_bl = bl; bl_sq = sq; best_q = is_ex_ch ? q_mm : q_m; }
             }
             best_sq = bl_sq;
         }
@@ -6232,6 +6634,7 @@ private:
                     min_v_cut = std::max(std::min(cfg_.smab_vmin, max_v), min_v_cut);
                 }
             }
+            const bool protect_ex = (cfg_.dag_exact || cfg_.dyn_clock_v53 || cfg_.root_mm_end >= 0.0f);
             for (int i = 0; i < (int)r0.num_children; ++i) {
                 int32_t c0 = r0.first_child + i;
                 const HotNode& ch0 = hot_[c0];
@@ -6244,13 +6647,18 @@ private:
                 int32_t v0 = ch0.visits;
                 int32_t v1 = ch1 ? ch1->visits : 0;
                 int32_t v_tot = v0 + v1;
-                if (v_tot < min_v_cut) continue;
+                bool is_ex = ((ch0.flags & F_EXACT_VAL) != 0) || (ch1 && ((ch1->flags & F_EXACT_VAL) != 0));
+                bool is_ex_ch = protect_ex && is_ex;
+                if (v_tot <= 0 || (!is_ex_ch && v_tot < min_v_cut)) continue;
 
                 double q_m = -((double)ch0.w_sum + (ch1 ? (double)ch1->w_sum : 0.0)) / (double)v_tot;
-                double q_mm = (((v0 > 0) ? ((double)v0 * (double)(-ch0.mm_val)) : 0.0) +
-                               ((v1 > 0) ? ((double)v1 * (double)(-ch1->mm_val)) : 0.0)) / (double)v_tot;
-                double bl = (1.0 - (double)cur_root_mm_) * q_m + (double)cur_root_mm_ * q_mm;
-                if (cfg_.smab_depth > 0 && max_v >= 128) {
+                int8_t ex_d_ch = (ch0.flags & F_EXACT_VAL) ? meta_[c0].exact_disc : ((ch1 && (ch1->flags & F_EXACT_VAL)) ? peer.meta_[c1].exact_disc : 0);
+                double q_mm = is_ex_ch
+                    ? (double)exact_disc_to_value_at(-ex_d_ch, root_idx_)
+                    : ((((v0 > 0) ? ((double)v0 * (double)(-ch0.mm_val)) : 0.0) +
+                        ((v1 > 0) ? ((double)v1 * (double)(-ch1->mm_val)) : 0.0)) / (double)v_tot);
+                double bl = is_ex_ch ? q_mm : ((1.0 - (double)cur_root_mm_) * q_m + (double)cur_root_mm_ * q_mm);
+                if (cfg_.smab_depth > 0 && max_v >= 128 && !is_ex_ch) {
                     double sm_num = 0.0, sm_den = 0.0;
                     if (v0 > 0) {
                         sm_num += (double)v0 * (double)(-subtree_mean_ab(c0, cfg_.smab_depth - 1, -2.0f, 2.0f, cfg_.smab_vmin));
@@ -6265,16 +6673,17 @@ private:
                         bl = (1.0 - (double)cfg_.smab_w) * bl + (double)cfg_.smab_w * q_smab;
                     }
                 }
-                bool is_ex = ((ch0.flags & F_EXACT_VAL) != 0) || (ch1 && ((ch1->flags & F_EXACT_VAL) != 0));
                 if (cfg_.smab_prior > 0.0f && !is_ex) {
                     bl += (double)cfg_.smab_prior * std::max(-5.0, std::log((double)ch0.prior + 1e-4));
                 }
-                if (cfg_.lcb_root) {
-                    bl -= (double)cfg_.lcb_c / std::sqrt((double)v_tot);
-                } else if (cfg_.smab_minv_frac > 0.0f && cfg_.smab_depth > 0) {
-                    bl -= 0.35 / std::sqrt((double)v_tot);
+                if (!is_ex_ch) {
+                    if (cfg_.lcb_root) {
+                        bl -= (double)cfg_.lcb_c / std::sqrt((double)v_tot);
+                    } else if (cfg_.smab_minv_frac > 0.0f && cfg_.smab_depth > 0) {
+                        bl -= 0.35 / std::sqrt((double)v_tot);
+                    }
                 }
-                if (bl > best_bl) { best_bl = bl; bl_sq = sq; best_q = q_m; }
+                if (bl > best_bl) { best_bl = bl; bl_sq = sq; best_q = is_ex_ch ? q_mm : q_m; }
             }
             best_sq = bl_sq;
         }
@@ -6342,7 +6751,33 @@ private:
             }
             qdata[leaf] = 0;
             const auto& e = *it.ce;
-            if (it.first_child >= 0 && !(hdata[leaf].flags & F_EXPANDED)) {
+            float v = e.eval_v;
+            float dag_v = 0.0f;
+            bool par_marked_exact = false;
+            if (cfg_.use_dag_tt) {
+                if (cfg_.dag_exact) {
+                    int dag_vis = 0; bool dag_ex = false; int8_t dag_d = 0;
+                    if (dag_tt_.probe_ex(bdata[leaf].P, bdata[leaf].O, 16, dag_v, dag_vis, dag_ex, dag_d)) {
+                        if (dag_ex && cfg_.use_solver && leaf != root_idx_) {
+                            mark_exact(leaf, dag_d, true);
+                            v = exact_disc_to_value_at(dag_d, leaf);
+                            par_marked_exact = true;
+                        } else if (!dag_ex) {
+                            float w_dag = 0.45f;
+                            if (dag_vis >= 64) {
+                                float t = std::min(1.0f, std::log2((float)dag_vis * (1.0f / 64.0f)) * 0.25f);
+                                w_dag = 0.45f + 0.25f * t;
+                            }
+                            v = (1.0f - w_dag) * v + w_dag * dag_v;
+                        }
+                        it.out_tt_hit = 1;
+                    }
+                } else if (dag_tt_.probe(bdata[leaf].P, bdata[leaf].O, 16, dag_v)) {
+                    v = 0.55f * v + 0.45f * dag_v;
+                    it.out_tt_hit = 1;
+                }
+            }
+            if (!par_marked_exact && it.first_child >= 0 && !(hdata[leaf].flags & F_EXPANDED)) {
                 int n = (int)e.n_moves;
                 int sum_q = (int)e.sum_q;
                 float inv_s = (sum_q > 0) ? (1.0f / (float)sum_q) : (1.0f / (float)n);
@@ -6358,17 +6793,12 @@ private:
                     ch.prior = (sum_q > 0) ? ((float)e.prob_q[k] * inv_s) : inv_s;
                     ch.first_child = -1; ch.parent = leaf;
                     ch.num_children = 0; ch.flags = 0; ch.best_mm_ci = -1;
+                    ch.raw_v_q = 0; ch.w2_sum = 0.0f;
                     mdata[cidx].move = (int8_t)sq; mdata[cidx].exact_disc = 0;
                 }
                 hdata[leaf].first_child = first;
                 hdata[leaf].num_children = (uint8_t)n;
                 hdata[leaf].flags |= F_EXPANDED;
-            }
-            float v = e.eval_v;
-            float dag_v = 0.0f;
-            if (cfg_.use_dag_tt && dag_tt_.probe(bdata[leaf].P, bdata[leaf].O, 16, dag_v)) {
-                v = 0.55f * v + 0.45f * dag_v;
-                it.out_tt_hit = 1;
             }
             it.out_depth = (int16_t)backup_path_up_to(leaf, v, true, it.ply2_anc, it.out_v_ply1, true, 1);
             it.out_exact = (hdata[it.ply2_anc].flags & (F_EXACT_VAL | F_EXACT_WIN)) ? 1u : 0u;

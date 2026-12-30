@@ -333,6 +333,9 @@ public:
         if (const char* pw_env = std::getenv("OTHELLO_TB_PERSIST_WAKE"); pw_env && pw_env[0]) {
             persist_wake_ = (std::atoi(pw_env) != 0);
         }
+        if (const char* ma_env = std::getenv("OTHELLO_TB_MPC_ANYTIME24"); ma_env && ma_env[0]) {
+            mpc_anytime_24_ = (std::atoi(ma_env) != 0);
+        }
         update_inner_mpc_margins();
         othello_v6::edge_corner_stab_lut();
         othello_v6::sq_adj_mask_lut();
@@ -525,13 +528,16 @@ public:
         for (int li = start_i; li < 4; ++li) {
             int lvl = LEVELS[li];
             if (lvl > max_mpc_lvl) break;
-            // Skip lvl=2 at emp=24..25 (lvl=1 warmed TT -> lvl=3); at emp>=26 run lvl=2 (z=1.78) anytime floor when min_mpc_lvl<=2!
-            if (lvl == 2 && max_mpc_lvl >= 3 && empties <= 25 && empties != 23) continue;
-            if (lvl == 2 && min_mpc_lvl >= 3 && empties >= 26) continue;
+            // Skip lvl=2 at emp=24..25 unless mpc_anytime_24_ is enabled (keeps lvl=2 z=1.78 anytime floor when lvl=3 times out!);
+            // at emp>=26 run lvl=2 anytime floor when min_mpc_lvl<=2 or mpc_anytime_24_!
+            if (lvl == 2 && max_mpc_lvl >= 3 && empties <= 25 && empties != 23 && !(mpc_anytime_24_ && empties >= 24)) continue;
+            if (lvl == 2 && min_mpc_lvl >= 3 && empties >= 26 && !mpc_anytime_24_) continue;
             if (lvl == 7 && empties > 25) break;
             if (std::chrono::steady_clock::now() >= orig_deadline) break;
-            // Enforce lvl>=3 quality floor at emp<=25 whenever max_mpc_lvl>=3, while allowing lvl=2 (z=1.78) anytime floor at emp>=26!
-            const int eff_min_lvl = (empties <= 25 && max_mpc_lvl >= 3) ? std::max(min_mpc_lvl, 3) : min_mpc_lvl;
+            // Enforce lvl>=3 quality floor at emp<=25 unless mpc_anytime_24_ allows lvl=2 anytime fallback at emp>=24!
+            const int eff_min_lvl = (mpc_anytime_24_ && empties >= 24)
+                                    ? std::min(min_mpc_lvl, 2)
+                                    : ((empties <= 25 && max_mpc_lvl >= 3) ? std::max(min_mpc_lvl, 3) : min_mpc_lvl);
             const bool meets_min = (lvl >= eff_min_lvl);
 
             // Give lvl=1 WDL pass full deadline so it always finishes finding best_m; only cap optional extra losing-bracket probes!
@@ -669,7 +675,7 @@ public:
                     deadline_ = brk_dl;
                     uint64_t est_n = 0;
                     const int est_d = 4 - (empties & 1); // parity-matched: 4 for even, 3 for odd!
-                    int est_q4 = shallow_mpc_ab(P, O, -260, 260, est_d, empties, false, 0, est_n, nullptr, moves, false);
+                    int est_q4 = shallow_mpc_ab(P, O, -260, 260, est_d, empties, false, 0, est_n, nullptr, moves, est_d >= 4);
                     if (empties & 1) est_q4 -= 7;
                     total_nodes += est_n;
                     int g1 = std::max(-62, std::min(high, even_floor(floor_div4(est_q4 + 2)) - ((empties >= 25) ? 6 : 4)));
@@ -712,8 +718,8 @@ public:
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 continue;
             }
-            // V19 emp >= 26 Anytime lvl=2 WIN -> save lvl=2 WIN fallback and upgrade straight to lvl=3!
-            if (empties >= 26 && lvl == 2 && wdl_ok && low >= 2) {
+            // V19/V46 Anytime lvl=2 WIN -> save lvl=2 WIN fallback and upgrade straight to lvl=3!
+            if ((empties >= 26 || (mpc_anytime_24_ && empties >= 24)) && lvl == 2 && wdl_ok && low >= 2) {
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = 2; any_completed = true; any_exact_disc = false; }
                 continue;
@@ -734,7 +740,7 @@ public:
             } else if ((low == -64 && high <= -2) || (high == 64 && low >= 2)) {
                 uint64_t est_n = 0;
                 const int est_d = (empties >= 22) ? (4 - (empties & 1)) : 3;
-                int est_q4 = shallow_mpc_ab(P, O, -260, 260, est_d, empties, false, 0, est_n, nullptr, moves, false);
+                int est_q4 = shallow_mpc_ab(P, O, -260, 260, est_d, empties, false, 0, est_n, nullptr, moves, est_d >= 4);
                 if (est_d & 1) est_q4 -= 7;
                 total_nodes += est_n;
                 if (!stop_flag_.load(std::memory_order_relaxed)) {
@@ -750,7 +756,7 @@ public:
             //  - emp == 26 lvl=2 -> lvl=3 (gap <= 4), emp >= 26 lvl=3 loss (gap <= 4), emp 18..22 lvl=3 -> lvl=7 (gap <= 4)
             const int early_gap = (empties >= 27 && lvl == 2 && max_mpc_lvl >= 3) ? 6
                                 : (((empties >= 26 && lvl == 3) ||
-                                    (empties == 26 && lvl == 2 && max_mpc_lvl >= 3) ||
+                                    ((empties == 26 || (mpc_anytime_24_ && empties >= 24 && wdl_ok)) && lvl == 2 && max_mpc_lvl >= 3) ||
                                     (empties >= 18 && empties <= 22 && lvl == 3 && max_mpc_lvl >= 7)) ? 4 : 0);
             while (low < high) {
                 if (early_gap > 0 && has_fail_high && (high - low <= early_gap)) break;
@@ -793,7 +799,7 @@ public:
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 break;
-            } else if (has_fail_high && (high - low <= (any_completed ? 2 : 6))) {
+            } else if (has_fail_high && (high - low <= ((any_completed || (!wdl_ok && high <= -2 && lvl == 2 && empties <= 25)) ? 2 : 6))) {
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 break;
@@ -3255,6 +3261,7 @@ private:
     bool shutdown_ = false;
     int session_depth_ = 0;
     bool persist_wake_ = true;
+    bool mpc_anytime_24_ = false;
     std::atomic<int> active_helpers_{0};
     std::atomic<bool> session_active_{false};
     std::atomic<uint64_t> session_start_win_{0};
