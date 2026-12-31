@@ -8,18 +8,18 @@
 
 ### Headline Milestones (Strict `<= 1.00×` Equal Wall-Clock, `-nobook`, `0` Illegal Moves)
 
-- **Gate 67 — FIVE All-Time World Records with 100% Native C++/HIP `O29n_v26_hip` (`62.39 KiB`) + `v65/v66` Engine (`K=3 B=120 ZC_IN=1 PREF_CHAIN=1 P1+P3+TT_SOFT CLK=11`, `364` verified games, `0` illegal moves):**
-  - **vs 4-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`50.50%` (`39W - 23D - 38L`, `+3.5 Elo`, 95% Wilson CI `[40.87%, 60.10%]`, `-1.02 ± 0.46 d`)** at **`96.1%`** clock — **FIRST-EVER `> 50.0%` WINNING SCORE vs `Egaroucid 8.0.0 L20`** (`1.73M/s` open, `22.3M/s` mid, `47.0%` CacheHit, `8.9 us` `T_fin`)!
-  - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`46.00%` (`36W - 20D - 44L`, `-27.9 Elo`, `[36.56%, 55.74%]`, `-1.78 ± 0.53 d`)** at **`93.0%`** clock — **new all-time `16T 8.0.0` Score% & `36W` record** (`47.3%` CacheHit record, `89%` MPC24, `9.4 us` `T_fin`)!
-  - **vs 16-Thread AVX-512 Egaroucid 7.8.2 L20 (`n=100`):** **`64.50%` (`50W - 29D - 21L`, `+103.7 Elo`, `[54.74%, 73.18%]`, `+0.96 ± 0.36 d`)** at **`90.4%`** clock — **shatters `7.8.2` record by `+2.0% / +15.0 Elo / +0.24 d` (`+103.7 Elo`!)**!
-  - **Combined `300`-Game Standard Score (`67-2/3/4`):** **`53.67%` (`125W - 72D - 103L`, `+25.5 Elo`, `[48.01%, 59.23%]`, `-0.61 ± 0.26 d`)** — **new all-time `300g` record (`+2.34% / +16.3 Elo` vs Gate 63)**!
-  - **Grand Total `364`-Game All-Tier Score (`+67-5` `0%-Solv`):** **`50.69%` (`143W - 83D - 138L`, `+4.8 Elo`, `[45.57%, 55.79%]`)** — **FIRST-EVER `> 50.0%` GRAND TOTAL ACROSS ALL 4 TIERS**!
-- **Pure Neural `0%-Solv` Record (`n=64`, zero endgame alpha-beta solver, Gate 63 `K=2 B=176`):** **`41.41%` (`18W - 17D - 29L`, `-60.3 Elo`, `[30.16%, 53.62%]`, `1.87M/s` midgame)** at **`90.8%`** clock vs `16T Egaroucid 8.0.0 L20` (`+7.03%` over Gate 58D; tied by `O29P+` at `19W / -5.78 d`).
+- **Gate 67 — New Aoi-64 Project Highs with 100% Native C++/HIP `O29n_v26_hip` (`62.39 KiB`) + `v65/v66` Engine (`K=3 B=120 ZC_IN=1 PREF_CHAIN=1 P1+P3+TT_SOFT CLK=11`, `364` verified games, `0` illegal moves):**
+  - **vs 4-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`50.50%` (`39W - 23D - 38L`, `+3.5 Elo`, 95% Wilson CI `[40.87%, 60.10%]`, `-1.02 ± 0.46 d`)** at **`96.1%`** clock — first `> 50.0%` equal-clock match result for Aoi-64 vs `Egaroucid 8.0.0 L20` (`1.73M/s` open, `22.3M/s` mid, `47.0%` CacheHit, `8.9 us` `T_fin`).
+  - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`46.00%` (`36W - 20D - 44L`, `-27.9 Elo`, `[36.56%, 55.74%]`, `-1.78 ± 0.53 d`)** at **`93.0%`** clock — new Aoi-64 peak on `16T 8.0.0` (`47.3%` CacheHit, `89%` MPC24, `9.4 us` `T_fin`).
+  - **vs 16-Thread AVX-512 Egaroucid 7.8.2 L20 (`n=100`):** **`64.50%` (`50W - 29D - 21L`, `+103.7 Elo`, `[54.74%, 73.18%]`, `+0.96 ± 0.36 d`)** at **`90.4%`** clock — new Aoi-64 peak on `16T 7.8.2` (`+2.0% / +15.0 Elo / +0.24 d` over Gate 63).
+  - **Combined `300`-Game Standard Score (`67-2/3/4`):** **`53.67%` (`125W - 72D - 103L`, `+25.5 Elo`, `[48.01%, 59.23%]`, `-0.61 ± 0.26 d`)** — new Aoi-64 `300g` peak (`+2.34% / +16.3 Elo` vs Gate 63).
+  - **Grand Total `364`-Game All-Tier Score (`+67-5` `0%-Solv`):** **`50.69%` (`143W - 83D - 138L`, `+4.8 Elo`, `[45.57%, 55.79%]`)** — first `> 50.0%` 4-tier combined score for Aoi-64.
+- **Pure Neural `0%-Solv` Project High (`n=64`, zero endgame alpha-beta solver, Gate 63 `K=2 B=176`):** **`41.41%` (`18W - 17D - 29L`, `-60.3 Elo`, `[30.16%, 53.62%]`, `1.87M/s` midgame)** at **`90.8%`** clock vs `16T Egaroucid 8.0.0 L20` (`+7.03%` over Gate 58D; tied by `O29P+` at `19W / -5.78 d`).
 - **100% Standalone Native C++/HIP Trainer (`src/v9/train_v29_hip/`, ZERO PyTorch / ZERO CUDA):** Trained `O29n_v26_hip` in **`8.36 min` at `19%` VRAM** (`-8.3%` faster than PyTorch!) with **`117/117` FP32 gradient parity (`1.45e-6` global rel-L2)** (`122/122` in `-DO29P_MODE=1`) and FP32-residual `BF16-WMMA` kernels (`43/43` kernels, `0` spills, `0` scratch), plus `--stop-at-preqat`, 17-shard Soft-Q default, single-round FP32 `d_du`, `P95` NF4 delta init, and `--pat-delta-wd`.
 - **RDNA4 `gfx1201` Track B L0-I$ ASM + `v63–v66` Engine Stack (`PREF_CHAIN=1`, `K=3` VL-Matched Ring Buffer, `P1+P3+TT_SOFT+CLK=11`, `O29P+` `arch=21`):**
   - **Track B (`eval_lds_v29.hip`)**: Hardware `bank_mask` DPP combiners + compact `21.8 KiB <= 32 KiB` L0-I$-resident spatial loop + vectorized `ds_load_b64`/`fdot2`/`f16x2` -> **`B=256` kernel `111.1 -> 88.1 us` (`1.26×–1.28×` faster!)**, `255/256` GPU parity, `0` spills across all `70/70` V9 kernels.
-  - **`v65` Zero-VL Cache-Hit Lookahead Prefetch (`OTHELLO_TB_PREF_CHAIN=1`)**: On every expanding cache hit, prefetches its top-2 highest-prior uncached children (`ce->prob_q[]` L1-hot) + prior-sorted siblings/uncles with `est_real = target_B/2` quota & round-robin cross-thread merge -> fills free `0 us` GPU slots up to `PF_B=256`, jumping live `CacheHit` to **`47.0–47.3%` (all-time record)** and lifting `16T 8.0.0` by **`+2.5%` (`43.5% -> 46.0%`)** at zero extra VL.
-  - **VL-Matched `K=3` Ring Buffer & `K=2` Fast Path (`mcts_turbo_v9.hpp`)**: `pipe_slots=2` remains the safe code default (with dedicated branch-free `v63` double-buffer fast path — best for `T=16 7.8.2` & `0%-Solv`), while `OTHELLO_TB_PIPE_SLOTS=3 OTHELLO_TB_ZC_IN=1 --batch 120` matches total in-flight VL (`3×120 ≈ 2×176`) and powers Gate 67's `50.50%` `4T` & `46.00%` `16T` records.
+  - **`v65` Zero-VL Cache-Hit Lookahead Prefetch (`OTHELLO_TB_PREF_CHAIN=1`)**: On every expanding cache hit, prefetches its top-2 highest-prior uncached children (`ce->prob_q[]` L1-hot) + prior-sorted siblings/uncles with `est_real = target_B/2` quota & round-robin cross-thread merge -> fills free `0 us` GPU slots up to `PF_B=256`, raising live `CacheHit` to **`47.0–47.3%`** (Aoi-64 best) and lifting `16T 8.0.0` by **`+2.5%` (`43.5% -> 46.0%`)** at zero extra VL.
+  - **VL-Matched `K=3` Ring Buffer & `K=2` Fast Path (`mcts_turbo_v9.hpp`)**: `pipe_slots=2` remains the safe code default (with dedicated branch-free `v63` double-buffer fast path — best for `T=16 7.8.2` & `0%-Solv`), while `OTHELLO_TB_PIPE_SLOTS=3 OTHELLO_TB_ZC_IN=1 --batch 120` matches total in-flight VL (`3×120 ≈ 2×176`) and achieves Gate 67's `50.50%` `4T` & `46.00%` `16T` project highs.
   - **Endgame MPC & Clock (`endgame_v9.hpp`, `mcts_turbo_v9.hpp`)**: Anytime `emp=23` (`OTHELLO_MPC_ANYTIME23=1`), soft TT seeding (`OTHELLO_TB_TT_SOFT_SEED=1`), `OTHELLO_TB_MPC_CAP24_FRAC=0`, and `OTHELLO_TB_V17_CLOCK=11` push `MPC24` completion to **`89–94%`**.
   - **Experimental `O29P+` (`arch=21`, `magic="O29P"`, `64,288 B + 1,024 B LUT = 65,312 B <= 65,331 B`)**: Supported in `model_spec_v29.hpp`, `eval_lds_v29.hip` (`vg=228/232, 0 spills, B=256 val=84.3 / pol=89.7 us`), `engine_aoi64_v9.cpp`, `verify_v29_parity.hip`, and `train_v29_hip/` (`-DO29P_MODE=1`): adds 2-phase `Base(INT8) + (t-0.5)*Delta(LSQ-NF4)` pattern LUTs + `PAT-FiLM` + `LeanSc++` (`n_sc=1,029`, `Q8_ROW` `se_w1`/`val_w2`, `Q8_1D` `pol_w1`). `O29n_v26_hip` (`arch=20`, `63,888 B`) remains our #1 match champion.
 
@@ -29,7 +29,7 @@
 
 All matches run without opening books (`-nobook`), using `bench/openings_paired.txt` (color-swapped paired openings independently audited for zero both-color D4 overlap against all training corpora), strict `<= 1.00×` equal wall-clock, and matched CPU thread caps.
 
-### 1. Gate 67 Five-World-Record Champion `O29n_v26_hip` (`62.39 KiB`, Native C++/HIP) & Gate 63 / 60B Controls vs Egaroucid 8.0.0 & 7.8.2 L20
+### 1. Gate 67 Best (`O29n_v26_hip`, `62.39 KiB`, Native C++/HIP) & Gate 63 / 60B Controls vs Egaroucid 8.0.0 & 7.8.2 L20
 
 | Opponent & Control | Model / Engine Stack | Games | W - D - L | Score% (95% Wilson CI) | Elo Diff | Avg Disc Margin | Mean Game Time (Ours vs. Opp) | Realized Clock | Archive |
 |---|---|---:|---:|---|---:|---:|---|---:|---|
@@ -130,7 +130,7 @@ OMP_NUM_THREADS=1 ./bin/engine_aoi64_v9 \
     --val /path/to/val_d18.bin
 ```
 
-### 3. Reproduce Gate 67 Five-World-Record Champion (`O29n_v26_hip`: `50.50%` vs `4T 8.0.0`, `46.00%` vs `16T 8.0.0`, `64.50%` vs `16T 7.8.2`)
+### 3. Reproduce Gate 67 Best (`O29n_v26_hip`: `50.50%` vs `4T 8.0.0`, `46.00%` vs `16T 8.0.0`, `64.50%` vs `16T 7.8.2`)
 
 Note: `pipe_slots=2` is the safe code default; Gate 67 enables the VL-matched `K=3` ring buffer (`--batch 120`, `OTHELLO_TB_PIPE_SLOTS=3`, `OTHELLO_TB_ZC_IN=1`, `OTHELLO_TB_PREF_CHAIN=1`, `OTHELLO_MPC_ANYTIME23=1`, `OTHELLO_TB_TT_SOFT_SEED=1`, `OTHELLO_TB_MPC_CAP24_FRAC=0`, `OTHELLO_TB_V17_CLOCK=11`) for `8.0.0` solver-enabled play (pass `--eg-threads 4` for the `50.50%` `+3.5 Elo` 4T match; use `--batch 176 OTHELLO_TB_PIPE_SLOTS=2 OTHELLO_TB_ZC_IN=0` for `16T 7.8.2` & `0%-Solv`):
 
@@ -246,15 +246,15 @@ aoi-64/
 │   ├── egaroucid_782_16t_clocks.json           # Egaroucid 7.8.2 16T clock calibration
 │   └── egaroucid_782_4t_clocks.json            # Egaroucid 7.8.2 4T clock calibration
 ├── results/
-│   ├── v67_2_o29n_v26hip_v65_pc1_k3b120_800_t16_n100.json # Gate 67: 46.00% (36W) vs 16T 8.0.0 L20 (RECORD)
-│   ├── v67_3_o29n_v26hip_v65_pc1_k3b120_800_t4_n100.json  # Gate 67: 50.50% (+3.5 Elo) vs 4T 8.0.0 L20 (FIRST WIN!)
-│   ├── v67_4_o29n_v26hip_v65_782_t16_n100.json            # Gate 67: 64.50% (+103.7 Elo, +0.96 d) vs 16T 7.8.2 (RECORD)
+│   ├── v67_2_o29n_v26hip_v65_pc1_k3b120_800_t16_n100.json # Gate 67: 46.00% (36W) vs 16T 8.0.0 L20 (Aoi-64 best)
+│   ├── v67_3_o29n_v26hip_v65_pc1_k3b120_800_t4_n100.json  # Gate 67: 50.50% (+3.5 Elo) vs 4T 8.0.0 L20 (Aoi-64 best)
+│   ├── v67_4_o29n_v26hip_v65_782_t16_n100.json            # Gate 67: 64.50% (+103.7 Elo, +0.96 d) vs 16T 7.8.2 (Aoi-64 best)
 │   ├── v67_5_o29n_v26hip_v65_800_nosolv_n64.json          # Gate 67: K=3 0%-Solv check vs 16T 8.0.0
 │   ├── v63_1_o29n_v26hip_v60_800_t16_n100.json            # Gate 63: 45.50% (-0.96 d) vs 16T 8.0.0 L20
 │   ├── v63_2_o29n_v26hip_v60_800_t4_n100.json             # Gate 63: 46.00% (-0.78 d) vs 4T 8.0.0 L20
 │   ├── v63_3_o29n_v25b_v60_800_t16_n100.json              # Gate 63: O29n_v25b PyTorch control vs 16T 8.0.0
 │   ├── v63_4_v26hip_v60_782_t16_n100.json                 # Gate 63: 62.50% (+0.72 d, 51W) vs 16T 7.8.2
-│   ├── v63_5_v26hip_v60_800_nosolv_n64.json               # Gate 63: 41.41% (1.87M/s) 0%-Solv vs 16T 8.0.0 (RECORD)
+│   ├── v63_5_v26hip_v60_800_nosolv_n64.json               # Gate 63: 41.41% (1.87M/s) 0%-Solv vs 16T 8.0.0 (Aoi-64 best)
 │   ├── v60b1_o29n_v21_d24_clk9_800_t4_n100.json           # Gate 60B: 50.00% (-0.46 d) vs 4T 8.0.0 L20
 │   ├── v60b3_o29n_v21_d24_clk9_800_t16_n100.json          # Gate 60B: 45.00% (-1.20 d) vs 16T 8.0.0 L20
 │   ├── v59b3_o29n_v21_v56fast_d24_800_t16_n100.json       # Gate 59B: 43.50% (-0.94 d) vs 16T 8.0.0 L20
