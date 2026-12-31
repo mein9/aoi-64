@@ -336,6 +336,11 @@ public:
         if (const char* ma_env = std::getenv("OTHELLO_TB_MPC_ANYTIME24"); ma_env && ma_env[0]) {
             mpc_anytime_24_ = (std::atoi(ma_env) != 0);
         }
+        if (const char* ma23_env = std::getenv("OTHELLO_MPC_ANYTIME23"); ma23_env && ma23_env[0]) {
+            mpc_anytime_23_ = (std::atoi(ma23_env) != 0);
+        } else if (const char* ma23_tb = std::getenv("OTHELLO_TB_MPC_ANYTIME23"); ma23_tb && ma23_tb[0]) {
+            mpc_anytime_23_ = (std::atoi(ma23_tb) != 0);
+        }
         update_inner_mpc_margins();
         othello_v6::edge_corner_stab_lut();
         othello_v6::sq_adj_mask_lut();
@@ -344,6 +349,8 @@ public:
         clear_tt();
         start_workers();
     }
+
+    void set_mpc_anytime_23(bool v) { mpc_anytime_23_ = v; }
 
     void abort_now() {
         time_up_.store(true, std::memory_order_relaxed);
@@ -528,14 +535,14 @@ public:
         for (int li = start_i; li < 4; ++li) {
             int lvl = LEVELS[li];
             if (lvl > max_mpc_lvl) break;
-            // Skip lvl=2 at emp=24..25 unless mpc_anytime_24_ is enabled (keeps lvl=2 z=1.78 anytime floor when lvl=3 times out!);
-            // at emp>=26 run lvl=2 anytime floor when min_mpc_lvl<=2 or mpc_anytime_24_!
-            if (lvl == 2 && max_mpc_lvl >= 3 && empties <= 25 && empties != 23 && !(mpc_anytime_24_ && empties >= 24)) continue;
-            if (lvl == 2 && min_mpc_lvl >= 3 && empties >= 26 && !mpc_anytime_24_) continue;
+            // Skip lvl=2 at emp=24..25 unless mpc_anytime_24_/23_ is enabled (keeps lvl=2 z=1.78 anytime floor when lvl=3 times out!);
+            // at emp>=26 run lvl=2 anytime floor when min_mpc_lvl<=2 or mpc_anytime_24_/23_!
+            if (lvl == 2 && max_mpc_lvl >= 3 && empties <= 25 && empties != 23 && !((mpc_anytime_24_ || mpc_anytime_23_) && empties >= 24)) continue;
+            if (lvl == 2 && min_mpc_lvl >= 3 && empties >= 26 && !(mpc_anytime_24_ || mpc_anytime_23_)) continue;
             if (lvl == 7 && empties > 25) break;
             if (std::chrono::steady_clock::now() >= orig_deadline) break;
-            // Enforce lvl>=3 quality floor at emp<=25 unless mpc_anytime_24_ allows lvl=2 anytime fallback at emp>=24!
-            const int eff_min_lvl = (mpc_anytime_24_ && empties >= 24)
+            // Enforce lvl>=3 quality floor at emp<=25 unless mpc_anytime_24_ (emp>=24) or mpc_anytime_23_ (emp>=23) allows lvl=2 anytime fallback!
+            const int eff_min_lvl = ((mpc_anytime_23_ && empties >= 23) || (mpc_anytime_24_ && empties >= 24))
                                     ? std::min(min_mpc_lvl, 2)
                                     : ((empties <= 25 && max_mpc_lvl >= 3) ? std::max(min_mpc_lvl, 3) : min_mpc_lvl);
             const bool meets_min = (lvl >= eff_min_lvl);
@@ -718,8 +725,8 @@ public:
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 continue;
             }
-            // V19/V46 Anytime lvl=2 WIN -> save lvl=2 WIN fallback and upgrade straight to lvl=3!
-            if ((empties >= 26 || (mpc_anytime_24_ && empties >= 24)) && lvl == 2 && wdl_ok && low >= 2) {
+            // V19/V46/V62 Anytime lvl=2 WIN -> save lvl=2 WIN fallback and upgrade straight to lvl=3!
+            if ((empties >= 26 || (mpc_anytime_23_ && empties >= 23) || (mpc_anytime_24_ && empties >= 24)) && lvl == 2 && wdl_ok && low >= 2) {
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = 2; any_completed = true; any_exact_disc = false; }
                 continue;
@@ -756,7 +763,9 @@ public:
             //  - emp == 26 lvl=2 -> lvl=3 (gap <= 4), emp >= 26 lvl=3 loss (gap <= 4), emp 18..22 lvl=3 -> lvl=7 (gap <= 4)
             const int early_gap = (empties >= 27 && lvl == 2 && max_mpc_lvl >= 3) ? 6
                                 : (((empties >= 26 && lvl == 3) ||
-                                    ((empties == 26 || (mpc_anytime_24_ && empties >= 24 && wdl_ok)) && lvl == 2 && max_mpc_lvl >= 3) ||
+                                    ((empties == 26 ||
+                                      (mpc_anytime_23_ && empties >= 23 && (wdl_ok || high <= -2)) ||
+                                      (mpc_anytime_24_ && empties >= 24 && wdl_ok)) && lvl == 2 && max_mpc_lvl >= 3) ||
                                     (empties >= 18 && empties <= 22 && lvl == 3 && max_mpc_lvl >= 7)) ? 4 : 0);
             while (low < high) {
                 if (early_gap > 0 && has_fail_high && (high - low <= early_gap)) break;
@@ -789,7 +798,7 @@ public:
 
             if (finished_disc) {
                 best_m = cur_m; best_sc = (low == high) ? low : even_floor((low + high) / 2);
-                if ((lvl == 2 && empties >= 24 && high <= -2) ||
+                if ((lvl == 2 && (empties >= 24 || (mpc_anytime_23_ && empties >= 23)) && high <= -2) ||
                     (lvl == 3 && empties <= 22 && high <= -2)) {
                     lvl1_loss_hint = best_sc;
                 }
@@ -799,7 +808,7 @@ public:
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 break;
-            } else if (has_fail_high && (high - low <= ((any_completed || (!wdl_ok && high <= -2 && lvl == 2 && empties <= 25)) ? 2 : 6))) {
+            } else if (has_fail_high && (high - low <= ((any_completed) ? 2 : ((!wdl_ok && high <= -2 && lvl == 2 && empties <= 25) ? ((mpc_anytime_23_ && empties >= 23) ? 4 : 2) : 6)))) {
                 best_m = cur_m; best_sc = low;
                 if (meets_min) { best_lvl = lvl; any_completed = true; any_exact_disc = false; }
                 break;
@@ -3262,6 +3271,7 @@ private:
     int session_depth_ = 0;
     bool persist_wake_ = true;
     bool mpc_anytime_24_ = false;
+    bool mpc_anytime_23_ = false;
     std::atomic<int> active_helpers_{0};
     std::atomic<bool> session_active_{false};
     std::atomic<uint64_t> session_start_win_{0};

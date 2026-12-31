@@ -891,6 +891,8 @@ public:
 
     static inline bool is_v17_arch(int a) { return a >= 5 && a <= 20; }
 
+    static constexpr int MAX_PIPE_SLOTS = 4;
+
     void init(const std::vector<int16_t>& model, int arch, int max_batch = 2048) {
         destroy();
         arch_ = arch;
@@ -907,7 +909,7 @@ public:
         const char* spw = std::getenv("OTHELLO_TB_SPIN_WAIT");
         spin_wait_ = spw ? (std::atoi(spw) != 0) : true;
         const char* wg128 = std::getenv("OTHELLO_V29_WG128_MAXB");
-        v29_wg128_maxb_ = wg128 ? std::atoi(wg128) : 256;
+        v29_wg128_maxb_ = wg128 ? std::atoi(wg128) : 0;
         out_stride_ = max_batch_;
         HIP_CHECK_V7(hipMalloc(&d_model_, model.size() * sizeof(int16_t)));
         if (arch_ == 12) {
@@ -919,7 +921,7 @@ public:
         unsigned int in_hflags = (zero_copy_ || zc_in_) ? (hipHostMallocMapped | hipHostMallocWriteCombined) : hipHostMallocDefault;
         unsigned int out_hflags = zero_copy_ ? hipHostMallocMapped : hipHostMallocDefault;
         size_t out_floats = (size_t)out_stride_ * 2 + (size_t)max_batch_ * 64;
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < MAX_PIPE_SLOTS; ++s) {
             HIP_CHECK_V7(hipStreamCreateWithFlags(&streams_[s], hipStreamNonBlocking));
             HIP_CHECK_V7(hipEventCreateWithFlags(&events_[s], hipEventDisableTiming));
             HIP_CHECK_V7(hipHostMalloc(&h_boards_[s], (size_t)max_batch_ * sizeof(othello_v5::BoardInputV5), in_hflags));
@@ -958,7 +960,7 @@ public:
             inited_ = false;
             return;
         }
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < MAX_PIPE_SLOTS; ++s) {
             if (streams_[s]) { (void)hipStreamSynchronize(streams_[s]); (void)hipStreamDestroy(streams_[s]); streams_[s] = nullptr; }
             if (events_[s])  { (void)hipEventDestroy(events_[s]); events_[s] = nullptr; }
             if (!zero_copy_ && !zc_in_ && d_boards_[s]) (void)hipFree(d_boards_[s]);
@@ -977,6 +979,7 @@ public:
     }
 
     int max_batch() const { return !is_v17_arch(arch_) ? base_.max_batch() : max_batch_; }
+    int max_pipe_slots() const { return !is_v17_arch(arch_) ? 2 : MAX_PIPE_SLOTS; }
     othello_v5::BoardInputV5* host_boards_ptr(int slot) { return !is_v17_arch(arch_) ? base_.host_boards_ptr(slot) : h_boards_[slot]; }
     const float* host_values_ptr(int slot)   const { return !is_v17_arch(arch_) ? base_.host_values_ptr(slot)   : h_values_[slot]; }
     const float* host_wins_ptr(int slot)     const { return !is_v17_arch(arch_) ? base_.host_wins_ptr(slot)     : h_wins_[slot]; }
@@ -1315,22 +1318,22 @@ private:
     bool zc_in_ = true;
     bool spin_wait_ = true;
     int arch_ = 0;
-    int v29_wg128_maxb_ = 256;
+    int v29_wg128_maxb_ = 0;
     int max_batch_ = 2048;
     int out_stride_ = 512;
     int16_t* d_model_ = nullptr;
-    hipStream_t streams_[2] = {nullptr, nullptr};
-    hipEvent_t events_[2] = {nullptr, nullptr};
-    othello_v5::BoardInputV5* h_boards_[2] = {nullptr, nullptr};
-    float* h_out_[2] = {nullptr, nullptr};
-    float* d_out_[2] = {nullptr, nullptr};
-    float* h_values_[2] = {nullptr, nullptr};
-    float* h_wins_[2]   = {nullptr, nullptr};
-    float* h_policies_[2] = {nullptr, nullptr};
-    othello_v5::BoardInputV5* d_boards_[2] = {nullptr, nullptr};
-    float* d_values_[2] = {nullptr, nullptr};
-    float* d_wins_[2]   = {nullptr, nullptr};
-    float* d_policies_[2] = {nullptr, nullptr};
+    hipStream_t streams_[MAX_PIPE_SLOTS] = {};
+    hipEvent_t events_[MAX_PIPE_SLOTS] = {};
+    othello_v5::BoardInputV5* h_boards_[MAX_PIPE_SLOTS] = {};
+    float* h_out_[MAX_PIPE_SLOTS] = {};
+    float* d_out_[MAX_PIPE_SLOTS] = {};
+    float* h_values_[MAX_PIPE_SLOTS] = {};
+    float* h_wins_[MAX_PIPE_SLOTS]   = {};
+    float* h_policies_[MAX_PIPE_SLOTS] = {};
+    othello_v5::BoardInputV5* d_boards_[MAX_PIPE_SLOTS] = {};
+    float* d_values_[MAX_PIPE_SLOTS] = {};
+    float* d_wins_[MAX_PIPE_SLOTS]   = {};
+    float* d_policies_[MAX_PIPE_SLOTS] = {};
     othello_v5::BoardInputV5* d_wake_boards_ = nullptr;
     float* d_wake_values_ = nullptr;
     float* d_wake_wins_   = nullptr;
@@ -1376,7 +1379,11 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("OTHELLO_TB_MPC_LVL"))     cfg.mpc_min_lvl = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_MPC_LVL2_MIN_EMP")) cfg.mpc_lvl2_min_emp = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_MPC_ANYTIME24")) cfg.mpc_anytime_24 = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("OTHELLO_MPC_ANYTIME23")) cfg.mpc_anytime_23 = (std::atoi(e) != 0);
+    else if (const char* e = std::getenv("OTHELLO_TB_MPC_ANYTIME23")) cfg.mpc_anytime_23 = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_MPC_CAP_FRAC")) cfg.mpc_cap_frac = std::max(0.0f, std::min(0.95f, (float)std::atof(e)));
+    if (const char* e = std::getenv("OTHELLO_TB_MPC_CAP24_FRAC")) cfg.mpc_cap24_frac = std::max(0.0f, std::min(0.95f, (float)std::atof(e)));
+    if (const char* e = std::getenv("OTHELLO_TB_TT_SOFT_SEED")) cfg.tt_soft_seed = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_EXACT_BOOST")) cfg.exact_boost = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_H71_CLOCK"))   cfg.h71_clock = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_H82_CLOCK"))   cfg.h82_clock = (std::atoi(e) != 0);
@@ -1465,6 +1472,8 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("OTHELLO_TB_FAST_LEAF6"))  cfg.fast_leaf_exact = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_SMAB_MINV_FRAC")) cfg.smab_minv_frac = std::atof(e);
     if (const char* e = std::getenv("OTHELLO_TB_FAST_MCTS"))   cfg.fast_mcts = std::atoi(e);
+    if (const char* e = std::getenv("OTHELLO_TB_PIPE_SLOTS"))  cfg.pipe_slots = std::max(2, std::min(4, std::atoi(e)));
+    if (const char* e = std::getenv("OTHELLO_TB_PIPE_MIN_V"))  cfg.pipe_min_v = std::max(0, std::atoi(e));
     if (const char* e = std::getenv("OTHELLO_TB_TT_SEED_MCTS")) cfg.tt_seed_mcts = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_TOPK_VERIFY")) cfg.topk_verify = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_TOPK_LO"))     cfg.topk_lo = std::atoi(e);

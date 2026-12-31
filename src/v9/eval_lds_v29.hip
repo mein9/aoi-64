@@ -116,7 +116,7 @@ __device__ __forceinline__ void init_nf4_lut256_lds(uint32_t* __restrict__ sm_lu
 // Eliminates LLVM's 7-insn (ds_load_u16 -> v_bfe -> v_mov_b16 -> v_bfe -> v_cvt_f32) sequence!
 __device__ __forceinline__ f16x2 i8x2_u16_to_f16x2(uint32_t raw16) {
     const uint32_t u = raw16 ^ 0x8080u;
-    const uint32_t p = __builtin_amdgcn_perm(0x64006400u, u, 0x04010400u);
+    const uint32_t p = __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u);
     f16x2 h;
     __builtin_memcpy(&h, &p, 4);
     const f16x2 bias = {(_Float16)(-1152.0f), (_Float16)(-1152.0f)};
@@ -131,8 +131,8 @@ __device__ __forceinline__ f16x2 ld_i8x2_as_f16x2(const int8_t* __restrict__ ptr
 
 __device__ __forceinline__ void i8x4_u32_to_f16x2(uint32_t raw32, f16x2& lo, f16x2& hi) {
     const uint32_t u  = raw32 ^ 0x80808080u;
-    const uint32_t p0 = __builtin_amdgcn_perm(0x64006400u, u, 0x04010400u);
-    const uint32_t p1 = __builtin_amdgcn_perm(0x64006400u, u, 0x04030402u);
+    const uint32_t p0 = __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u);
+    const uint32_t p1 = __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u);
     const f16x2 bias  = {(_Float16)(-1152.0f), (_Float16)(-1152.0f)};
     __builtin_memcpy(&lo, &p0, 4); lo += bias;
     __builtin_memcpy(&hi, &p1, 4); hi += bias;
@@ -269,11 +269,71 @@ __device__ __forceinline__ f16x2 hswish_f16x2(f16x2 v) {
     return v * t;
 }
 
+// Native RDNA4 (gfx1201) hardware bank_mask DPP combiners (0 adds, 0 cndmasks!)
+// 16-lane DPP row banks: Bank0={0..3}, Bank1={4..7}, Bank2={8..11}, Bank3={12..15}
+//   rb==0 -> bank_mask:0x3 | rb==1 -> bank_mask:0xc | col<4 -> bank_mask:0x5 | col>=4 -> bank_mask:0xa
+__device__ __forceinline__ f16x2 dpp_shl8_shr8_f16x2(f16x2 a_for_rb0, f16x2 b_for_rb1) {
+    uint32_t ab, bb, out_b;
+    __builtin_memcpy(&ab, &a_for_rb0, 4);
+    __builtin_memcpy(&bb, &b_for_rb1, 4);
+    asm("v_mov_b32_dpp %0, %1 row_shl:8 row_mask:0xf bank_mask:0x3 bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %0, %2 row_shr:8 row_mask:0xf bank_mask:0xc bound_ctrl:1"
+        : "=&v"(out_b) : "v"(ab), "v"(bb));
+    f16x2 out;
+    __builtin_memcpy(&out, &out_b, 4);
+    return out;
+}
+
+__device__ __forceinline__ f16x2 dpp_shl9_shr9_f16x2(f16x2 v) {
+    uint32_t vb, out_b;
+    __builtin_memcpy(&vb, &v, 4);
+    asm("v_mov_b32_dpp %0, %1 row_shl:9 row_mask:0xf bank_mask:0x3 bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %0, %1 row_shr:9 row_mask:0xf bank_mask:0xc bound_ctrl:1"
+        : "=&v"(out_b) : "v"(vb));
+    f16x2 out;
+    __builtin_memcpy(&out, &out_b, 4);
+    return out;
+}
+
+__device__ __forceinline__ f16x2 dpp_anti_pair2_f16x2(f16x2 v, bool not_0_15) {
+    uint32_t vb, out_b;
+    __builtin_memcpy(&vb, &v, 4);
+    asm("v_mov_b32_dpp %0, %1 row_shl:7 row_mask:0xf bank_mask:0x3 bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %0, %1 row_shr:7 row_mask:0xf bank_mask:0xc bound_ctrl:1"
+        : "=&v"(out_b) : "v"(vb));
+    out_b &= (not_0_15 ? 0xFFFFFFFFu : 0u);
+    f16x2 out;
+    __builtin_memcpy(&out, &out_b, 4);
+    return v + out;
+}
+
+__device__ __forceinline__ f16x2 dpp_shl4_bm5_over_f16x2(f16x2 base, f16x2 src) {
+    uint32_t rb_b, sb;
+    __builtin_memcpy(&rb_b, &base, 4);
+    __builtin_memcpy(&sb,   &src,  4);
+    asm("v_mov_b32_dpp %0, %1 row_shl:4 row_mask:0xf bank_mask:0x5 bound_ctrl:1"
+        : "+v"(rb_b) : "v"(sb));
+    f16x2 out;
+    __builtin_memcpy(&out, &rb_b, 4);
+    return out;
+}
+
+__device__ __forceinline__ f16x2 dpp_shr4_bma_over_f16x2(f16x2 base, f16x2 src) {
+    uint32_t rb_b, sb;
+    __builtin_memcpy(&rb_b, &base, 4);
+    __builtin_memcpy(&sb,   &src,  4);
+    asm("v_mov_b32_dpp %0, %1 row_shr:4 row_mask:0xf bank_mask:0xa bound_ctrl:1"
+        : "+v"(rb_b) : "v"(sb));
+    f16x2 out;
+    __builtin_memcpy(&out, &rb_b, 4);
+    return out;
+}
+
 __device__ __forceinline__ f16x2 stripe16_sum_f16x2(f16x2 v) {
     v += dpp_f16x2<0x0B1>(v);
     v += dpp_f16x2<0x04E>(v);
     v += dpp_f16x2<0x141>(v);
-    v += dpp_f16x2<0x118>(v) + dpp_f16x2<0x108>(v);
+    v += dpp_shl8_shr8_f16x2(v, v);
     return v;
 }
 
@@ -292,26 +352,24 @@ __device__ __forceinline__ void push_rot_f16x2(uint32_t& w0, uint32_t& w1, uint3
     w0 = w1; w1 = w2; w2 = w3; w3 = bits;
 }
 
-// Packed f16x2 Pure-DPP Diagonal Axial Sum (processes 2 channels per DPP instruction!)
-// Note: multiplies diagonal sums by 0.125f BEFORE multiplying by aw_dg_8 to prevent FP16 subnormal underflow.
+// Packed f16x2 Pure-DPP Diagonal Axial Sum using RDNA4 gfx1201 hardware bank_mask!
+// aw_dg_g_8 already includes (gamma * 0.125f) so 0 extra scale/mul insns per stripe!
 __device__ __forceinline__ void add_diag_axial_dpp_f16x2(
     f16x2 n0, f16x2 n1, f16x2 n2, f16x2 n3,
-    int sq16, int rb, int col, f16x2 aw_dg_8,
+    int sq16, int col, f16x2 aw_dg_g_8,
     f16x2& d0, f16x2& d1, f16x2& d2, f16x2& d3
 ) {
-    const bool m_c6  = (col < 6);
-    const bool m_c2  = (col >= 2);
-    const bool m_c4l = (col < 4);
-    const bool m_c4g = (col >= 4);
-    const f16x2 c_18 = {(_Float16)0.125f, (_Float16)0.125f};
+    const bool m_c6 = (col < 6);
+    const bool m_c2 = (col >= 2);
+    const bool not_0_15 = (sq16 != 0) && (sq16 != 15);
 
-    // Main Diagonal (dr=+1, dc=+1) — disjoint-mask select saves 8x v_pk_add_f16!
+    // Main Diagonal (dr=+1, dc=+1): bank_mask shl9|shr9 (0 adds!) + bank_mask shl4/shr4 (0 2nd cndmask!)
     f16x2 ms0, ms1, ms2, ms3;
     {
-        f16x2 a0 = n0 + dpp_f16x2<0x109>(n0) + dpp_f16x2<0x119>(n0);
-        f16x2 a1 = n1 + dpp_f16x2<0x109>(n1) + dpp_f16x2<0x119>(n1);
-        f16x2 a2 = n2 + dpp_f16x2<0x109>(n2) + dpp_f16x2<0x119>(n2);
-        f16x2 a3 = n3 + dpp_f16x2<0x109>(n3) + dpp_f16x2<0x119>(n3);
+        f16x2 a0 = n0 + dpp_shl9_shr9_f16x2(n0);
+        f16x2 a1 = n1 + dpp_shl9_shr9_f16x2(n1);
+        f16x2 a2 = n2 + dpp_shl9_shr9_f16x2(n2);
+        f16x2 a3 = n3 + dpp_shl9_shr9_f16x2(n3);
 
         auto down2 = [&](f16x2 v) -> f16x2 {
             return select2_disjoint_f16x2(dpp_f16x2<0x102>(v), m_c6, dpp_f16x2<0x117>(v), sq16 == 14);
@@ -325,20 +383,18 @@ __device__ __forceinline__ void add_diag_axial_dpp_f16x2(
         f16x2 b2 = a2 + down2(a3);
         f16x2 b3 = a3 + up2(a2);
 
-        ms0 = b0 + select2_disjoint_f16x2(dpp_f16x2<0x104>(b2), m_c4l, dpp_f16x2<0x115>(b2), sq16 == 12);
+        ms0 = b0 + dpp_shl4_bm5_over_f16x2(mask_f16x2(dpp_f16x2<0x115>(b2), sq16 == 12), b2);
         ms1 = b1 + down2(b2);
         ms2 = b2 + up2(b1);
-        ms3 = b3 + select2_disjoint_f16x2(dpp_f16x2<0x114>(b1), m_c4g, dpp_f16x2<0x105>(b1), sq16 == 3);
+        ms3 = b3 + dpp_shr4_bma_over_f16x2(mask_f16x2(dpp_f16x2<0x105>(b1), sq16 == 3), b1);
     }
 
-    // Anti-Diagonal (dr=+1, dc=-1) — disjoint-mask select + fused (ms + as)*0.125*aw_dg!
+    // Anti-Diagonal (dr=+1, dc=-1): bank_mask pair2 + bank_mask shl4/shr4!
     {
-        const bool m_dn = (rb == 0) && (col > 0);
-        const bool m_up = (rb == 1) && (col < 7);
-        auto pair2 = [&](f16x2 v) -> f16x2 {
-            return v + select2_disjoint_f16x2(dpp_f16x2<0x107>(v), m_dn, dpp_f16x2<0x117>(v), m_up);
-        };
-        f16x2 e0 = pair2(n0), e1 = pair2(n1), e2 = pair2(n2), e3 = pair2(n3);
+        f16x2 e0 = dpp_anti_pair2_f16x2(n0, not_0_15);
+        f16x2 e1 = dpp_anti_pair2_f16x2(n1, not_0_15);
+        f16x2 e2 = dpp_anti_pair2_f16x2(n2, not_0_15);
+        f16x2 e3 = dpp_anti_pair2_f16x2(n3, not_0_15);
 
         auto down2 = [&](f16x2 v) -> f16x2 {
             return select2_disjoint_f16x2(dpp_f16x2<0x112>(v), m_c2, dpp_f16x2<0x119>(v), sq16 == 9);
@@ -352,15 +408,15 @@ __device__ __forceinline__ void add_diag_axial_dpp_f16x2(
         f16x2 f2 = e2 + down2(e3);
         f16x2 f3 = e3 + up2(e2);
 
-        f16x2 as0 = f0 + select2_disjoint_f16x2(dpp_f16x2<0x114>(f2), m_c4g, dpp_f16x2<0x11B>(f2), sq16 == 11);
+        f16x2 as0 = f0 + dpp_shr4_bma_over_f16x2(mask_f16x2(dpp_f16x2<0x11B>(f2), sq16 == 11), f2);
         f16x2 as1 = f1 + down2(f2);
         f16x2 as2 = f2 + up2(f1);
-        f16x2 as3 = f3 + select2_disjoint_f16x2(dpp_f16x2<0x104>(f1), m_c4l, dpp_f16x2<0x10B>(f1), sq16 == 4);
+        f16x2 as3 = f3 + dpp_shl4_bm5_over_f16x2(mask_f16x2(dpp_f16x2<0x10B>(f1), sq16 == 4), f1);
 
-        d0 += ((ms0 + as0) * c_18) * aw_dg_8;
-        d1 += ((ms1 + as1) * c_18) * aw_dg_8;
-        d2 += ((ms2 + as2) * c_18) * aw_dg_8;
-        d3 += ((ms3 + as3) * c_18) * aw_dg_8;
+        d0 += (ms0 + as0) * aw_dg_g_8;
+        d1 += (ms1 + as1) * aw_dg_g_8;
+        d2 += (ms2 + as2) * aw_dg_g_8;
+        d3 += (ms3 + as3) * aw_dg_g_8;
     }
 }
 
@@ -544,58 +600,69 @@ __device__ __forceinline__ void eval_one_board_v29(
         float q14_bot = ((col >= 4) ? q24s_3 : q24s_2) * sc_sqg0;
         float q15_bot = ((col >= 4) ? q24m_3 : q24m_2) * sc_sqg1;
 
+        // Compact Stem WMMA + Packed f16x2 Hoisted Bias (ds_load_b64 + 2-insn clamp hswish, 0 v_mov rotations!)
+        f16x2 sc_spg_2  = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_PAT_G);
+        f16x2 sc_sph0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_PH_W + 0);
+        f16x2 sc_sph1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_PH_W + 1);
+        f16x2 sc_sqg0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_Q_G  + 0);
+        f16x2 sc_sqg1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_Q_G  + 1);
+        f16x2 sc_p0_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb0);
+        f16x2 sc_p1_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb1);
+        f16x2 sc_p2_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb2);
+        f16x2 sc_p3_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb3);
+        f16x2 ptot_2    = {(_Float16)pat_tot, (_Float16)pat_tot};
+        f16x2 sph_2     = {(_Float16)phase,   (_Float16)phase};
+        f16x2 sph2_2    = {(_Float16)phase2,  (_Float16)phase2};
+        f16x2 q14t_2    = {(_Float16)q14_top, (_Float16)q14_top};
+        f16x2 q15t_2    = {(_Float16)q15_top, (_Float16)q15_top};
+        f16x2 q14b_2    = {(_Float16)q14_bot, (_Float16)q14_bot};
+        f16x2 q15b_2    = {(_Float16)q15_bot, (_Float16)q15_bot};
+        auto pair_of_s  = [](const f16x8& v, int k) -> f16x2 { return {v[k * 2], v[k * 2 + 1]}; };
+
         #pragma unroll
         for (int ck = 0; ck < CK; ++ck) {
+            const int cb = ck * 16 + khalf;
             f16x8 sw_tile = ld_w_i8_as_f16x8<0>(sw_i8, ck * 16 + sq16, khalf, L::C_IN);
             f32x8 a0 = {0,0,0,0,0,0,0,0}, a1 = a0, a2 = a0, a3 = a0;
             a0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(sw_tile, in0, a0);
             a1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(sw_tile, in1, a1);
             a2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(sw_tile, in2, a2);
             a3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(sw_tile, in3, a3);
-            uint32_t r0w0=0, r0w1=0, r0w2=0, r0w3=0, r1w0=0, r1w1=0, r1w2=0, r1w3=0;
-            uint32_t r2w0=0, r2w1=0, r2w2=0, r2w3=0, r3w0=0, r3w1=0, r3w2=0, r3w3=0;
-            auto rot_f32 = [](f32x8& v) -> float {
-                float r = v[0];
-                v[0]=v[1]; v[1]=v[2]; v[2]=v[3]; v[3]=v[4]; v[4]=v[5]; v[5]=v[6]; v[6]=v[7]; v[7]=r;
-                return r;
-            };
-            #pragma unroll 1
+
+            f16x8 v_spg  = ld_w_i8_as_f16x8<0>(spg,     0, cb, 0);
+            f16x8 v_sph0 = ld_w_i8_as_f16x8<0>(sph,     0, cb, 0);
+            f16x8 v_sph1 = ld_w_i8_as_f16x8<0>(sph + C, 0, cb, 0);
+            f16x8 v_sqg0 = ld_w_i8_as_f16x8<0>(sqg,     0, cb, 0);
+            f16x8 v_sqg1 = ld_w_i8_as_f16x8<0>(sqg + C, 0, cb, 0);
+            f16x8 v_p0   = ld_w_i8_as_f16x8<0>(spb0,    0, cb, 0);
+            f16x8 v_p1   = ld_w_i8_as_f16x8<0>(spb1,    0, cb, 0);
+            f16x8 v_p2   = ld_w_i8_as_f16x8<0>(spb2,    0, cb, 0);
+            f16x8 v_p3   = ld_w_i8_as_f16x8<0>(spb3,    0, cb, 0);
+
+            #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                int c0 = ck * 16 + khalf + k * 2, c1 = c0 + 1;
-                float sw0 = v28_sc(sc_u16, L::SC_STEM_W + c0);
-                float sw1 = v28_sc(sc_u16, L::SC_STEM_W + c1);
-                float sh0 = pat_tot * ((float)spg[c0] * sc_spg) + phase * ((float)sph[c0] * sc_sph0) + phase2 * ((float)sph[C + c0] * sc_sph1);
-                float sh1 = pat_tot * ((float)spg[c1] * sc_spg) + phase * ((float)sph[c1] * sc_sph0) + phase2 * ((float)sph[C + c1] * sc_sph1);
-                float top0 = sh0 + fmaf(q14_top, (float)sqg[c0], q15_top * (float)sqg[C + c0]);
-                float top1 = sh1 + fmaf(q14_top, (float)sqg[c1], q15_top * (float)sqg[C + c1]);
-                float bot0 = sh0 + fmaf(q14_bot, (float)sqg[c0], q15_bot * (float)sqg[C + c0]);
-                float bot1 = sh1 + fmaf(q14_bot, (float)sqg[c1], q15_bot * (float)sqg[C + c1]);
+                int c0 = cb + k * 2;
+                f16x2 sw2  = v28_sc_f16x2_pair(sc_u16, L::SC_STEM_W + c0);
+                f16x2 sh   = ptot_2 * (pair_of_s(v_spg, k) * sc_spg_2)
+                           + sph_2  * (pair_of_s(v_sph0, k) * sc_sph0_2)
+                           + sph2_2 * (pair_of_s(v_sph1, k) * sc_sph1_2);
+                f16x2 q0v  = pair_of_s(v_sqg0, k);
+                f16x2 q1v  = pair_of_s(v_sqg1, k);
+                f16x2 top  = sh + q14t_2 * q0v + q15t_2 * q1v;
+                f16x2 bot  = sh + q14b_2 * q0v + q15b_2 * q1v;
 
-                float v0a = rot_f32(a0), v0b = rot_f32(a0);
-                float v1a = rot_f32(a1), v1b = rot_f32(a1);
-                float v2a = rot_f32(a2), v2b = rot_f32(a2);
-                float v3a = rot_f32(a3), v3b = rot_f32(a3);
-
-                f16x2 h0p = {(_Float16)hswish_f32(fmaf(v0a, sw0, top0 + (float)spb0[c0] * sc_p0)),
-                             (_Float16)hswish_f32(fmaf(v0b, sw1, top1 + (float)spb0[c1] * sc_p0))};
-                f16x2 h1p = {(_Float16)hswish_f32(fmaf(v1a, sw0, top0 + (float)spb1[c0] * sc_p1)),
-                             (_Float16)hswish_f32(fmaf(v1b, sw1, top1 + (float)spb1[c1] * sc_p1))};
-                f16x2 h2p = {(_Float16)hswish_f32(fmaf(v2a, sw0, bot0 + (float)spb2[c0] * sc_p2)),
-                             (_Float16)hswish_f32(fmaf(v2b, sw1, bot1 + (float)spb2[c1] * sc_p2))};
-                f16x2 h3p = {(_Float16)hswish_f32(fmaf(v3a, sw0, bot0 + (float)spb3[c0] * sc_p3)),
-                             (_Float16)hswish_f32(fmaf(v3b, sw1, bot1 + (float)spb3[c1] * sc_p3))};
-                push_rot_f16x2(r0w0, r0w1, r0w2, r0w3, h0p);
-                push_rot_f16x2(r1w0, r1w1, r1w2, r1w3, h1p);
-                push_rot_f16x2(r2w0, r2w1, r2w2, r2w3, h2p);
-                push_rot_f16x2(r3w0, r3w1, r3w2, r3w3, h3p);
-            }
-            {
-                uint32_t t0[4] = {r0w0, r0w1, r0w2, r0w3}; __builtin_memcpy(&x[0][ck], t0, 16);
-                uint32_t t1[4] = {r1w0, r1w1, r1w2, r1w3}; __builtin_memcpy(&x[1][ck], t1, 16);
-                uint32_t t2[4] = {r2w0, r2w1, r2w2, r2w3}; __builtin_memcpy(&x[2][ck], t2, 16);
-                uint32_t t3[4] = {r3w0, r3w1, r3w2, r3w3}; __builtin_memcpy(&x[3][ck], t3, 16);
+                f16x2 h0 = hswish_f16x2(f16x2{(_Float16)a0[k*2], (_Float16)a0[k*2+1]} * sw2 + (top + pair_of_s(v_p0, k) * sc_p0_2));
+                f16x2 h1 = hswish_f16x2(f16x2{(_Float16)a1[k*2], (_Float16)a1[k*2+1]} * sw2 + (top + pair_of_s(v_p1, k) * sc_p1_2));
+                f16x2 h2 = hswish_f16x2(f16x2{(_Float16)a2[k*2], (_Float16)a2[k*2+1]} * sw2 + (bot + pair_of_s(v_p2, k) * sc_p2_2));
+                f16x2 h3 = hswish_f16x2(f16x2{(_Float16)a3[k*2], (_Float16)a3[k*2+1]} * sw2 + (bot + pair_of_s(v_p3, k) * sc_p3_2));
+                x[0][ck][k*2] = h0[0]; x[0][ck][k*2+1] = h0[1];
+                x[1][ck][k*2] = h1[0]; x[1][ck][k*2+1] = h1[1];
+                x[2][ck][k*2] = h2[0]; x[2][ck][k*2+1] = h2[1];
+                x[3][ck][k*2] = h3[0]; x[3][ck][k*2+1] = h3[1];
             }
         }
+        (void)sc_sqg0_2; (void)sc_sqg1_2; (void)sc_p0; (void)sc_p1; (void)sc_p2; (void)sc_p3;
+        (void)sc_spg; (void)sc_sph0; (void)sc_sph1;
     }
 
     // 3. 6 Untied Uniform C=48 Axial+Diag+INT4-PW+SE Blocks (SE on ALL 6 ticks, Mid-PE after tick==2!)
@@ -651,28 +718,48 @@ __device__ __forceinline__ void eval_one_board_v29(
         f16x2 inv2_2 = {(_Float16)calc_inv(2), (_Float16)calc_inv(2)};
         f16x2 inv3_2 = {(_Float16)calc_inv(3), (_Float16)calc_inv(3)};
 
-        // 3a. Packed f16x2 Spatial Mixing (2 channels/cycle, ld_i8x2_as_f16x2, disjoint DPP, 2-insn clamp hswish!) -> u[4][3]
+        // 3a. Packed f16x2 Spatial Mixing (21.8 KiB 6xBLK <= 32 KiB L0 I$ resident + gfx1201 bank_mask DPP!) -> u[4][3]
         f16x8 u[4][CK];
-        const f16x2 c_18 = {(_Float16)0.125f, (_Float16)0.125f};
+        const f16x2 c_18  = {(_Float16)0.125f, (_Float16)0.125f};
         const f16x2 c_164 = {(_Float16)(1.0f / 64.0f), (_Float16)(1.0f / 64.0f)};
         #pragma unroll
         for (int ck = 0; ck < CK; ++ck) {
+            const int cb = ck * 16 + khalf;
             uint32_t x0w0, x0w1, x0w2, x0w3, x1w0, x1w1, x1w2, x1w3;
             uint32_t x2w0, x2w1, x2w2, x2w3, x3w0, x3w1, x3w2, x3w3;
             {
-                uint32_t tmp[4];
-                __builtin_memcpy(tmp, &x[0][ck], 16); x0w0=tmp[0]; x0w1=tmp[1]; x0w2=tmp[2]; x0w3=tmp[3];
-                __builtin_memcpy(tmp, &x[1][ck], 16); x1w0=tmp[0]; x1w1=tmp[1]; x1w2=tmp[2]; x1w3=tmp[3];
-                __builtin_memcpy(tmp, &x[2][ck], 16); x2w0=tmp[0]; x2w1=tmp[1]; x2w2=tmp[2]; x2w3=tmp[3];
-                __builtin_memcpy(tmp, &x[3][ck], 16); x3w0=tmp[0]; x3w1=tmp[1]; x3w2=tmp[2]; x3w3=tmp[3];
+                uint32_t t[4];
+                __builtin_memcpy(t, &x[0][ck], 16); x0w0=t[0]; x0w1=t[1]; x0w2=t[2]; x0w3=t[3];
+                __builtin_memcpy(t, &x[1][ck], 16); x1w0=t[0]; x1w1=t[1]; x1w2=t[2]; x1w3=t[3];
+                __builtin_memcpy(t, &x[2][ck], 16); x2w0=t[0]; x2w1=t[1]; x2w2=t[2]; x2w3=t[3];
+                __builtin_memcpy(t, &x[3][ck], 16); x3w0=t[0]; x3w1=t[1]; x3w2=t[2]; x3w3=t[3];
             }
             uint32_t u0w0=0, u0w1=0, u0w2=0, u0w3=0, u1w0=0, u1w1=0, u1w2=0, u1w3=0;
             uint32_t u2w0=0, u2w1=0, u2w2=0, u2w3=0, u3w0=0, u3w1=0, u3w2=0, u3w3=0;
 
             #pragma unroll 1
             for (int k = 0; k < 4; ++k) {
-                int c0 = ck * 16 + khalf + k * 2;
-                f16x2 g2 = ld_i8x2_as_f16x2(trg + c0) * sc_trg_2;
+                const int c0 = cb + k * 2;
+                f16x2 gam = c1_2 + ld_i8x2_as_f16x2(tg + c0) * sc_tg_2
+                          + (ld_i8x2_as_f16x2(fgw + c0) * sc_fg0_2) * ph_2
+                          + (ld_i8x2_as_f16x2(fgw + C + c0) * sc_fg1_2) * ph2_2;
+                f16x2 bet = ld_i8x2_as_f16x2(tb + c0) * sc_tb_2
+                          + (ld_i8x2_as_f16x2(phw + c0) * sc_ph0_2) * ph_2
+                          + (ld_i8x2_as_f16x2(phw + C + c0) * sc_ph1_2) * ph2_2
+                          + (ld_i8x2_as_f16x2(db + c0) * sc_db_2) * gam;
+                f16x2 aw_rc_g = (ld_i8x2_as_f16x2(ax + c0) * sc_ax0_2) * (gam * c_18);
+                f16x2 aw_g_g  = (ld_i8x2_as_f16x2(ax + C + c0) * sc_ax1_2) * gam;
+                f16x2 aw_dg_g = (ld_i8x2_as_f16x2(ax + 2 * C + c0) * sc_ax2_2) * (gam * c_18);
+                f16x2 g2      = ld_i8x2_as_f16x2(trg + c0) * sc_trg_2;
+
+                const uint16_t* dw16 = reinterpret_cast<const uint16_t*>(dw + c0 * 3);
+                const uint32_t dw_lo = (uint32_t)dw16[0] | ((uint32_t)dw16[1] << 16);
+                const uint32_t dw_hi = (uint32_t)dw16[2];
+                f16x2 sc_dwg = v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_DW_W + c0) * gam;
+                f16x2 kc = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0300u)) * sc_dwg;
+                f16x2 ko = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0401u)) * sc_dwg;
+                f16x2 kd = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0502u)) * sc_dwg;
+
                 f16x2 n0 = pop_rot_f16x2(x0w0, x0w1, x0w2, x0w3) * (inv0_2 * g2);
                 f16x2 n1 = pop_rot_f16x2(x1w0, x1w1, x1w2, x1w3) * (inv1_2 * g2);
                 f16x2 n2 = pop_rot_f16x2(x2w0, x2w1, x2w2, x2w3) * (inv2_2 * g2);
@@ -683,31 +770,17 @@ __device__ __forceinline__ void eval_one_board_v29(
                 };
                 f16x2 lh0 = lr_sum(n0), lh1 = lr_sum(n1), lh2 = lr_sum(n2), lh3 = lr_sum(n3);
 
-                f16x2 lv0 = dpp_f16x2<0x118>(n0)                       + dpp_f16x2<0x108>(n0) + dpp_f16x2<0x118>(n1);
-                f16x2 lv1 = dpp_f16x2<0x118>(n1) + dpp_f16x2<0x108>(n0) + dpp_f16x2<0x108>(n1) + dpp_f16x2<0x118>(n2);
-                f16x2 lv2 = dpp_f16x2<0x118>(n2) + dpp_f16x2<0x108>(n1) + dpp_f16x2<0x108>(n2) + dpp_f16x2<0x118>(n3);
-                f16x2 lv3 = dpp_f16x2<0x118>(n3) + dpp_f16x2<0x108>(n2) + dpp_f16x2<0x108>(n3);
+                f16x2 n01 = n0 + n1, n12 = n1 + n2, n23 = n2 + n3;
+                f16x2 lv0 = dpp_shl8_shr8_f16x2(n0,  n01);
+                f16x2 lv1 = dpp_shl8_shr8_f16x2(n01, n12);
+                f16x2 lv2 = dpp_shl8_shr8_f16x2(n12, n23);
+                f16x2 lv3 = dpp_shl8_shr8_f16x2(n23, n3);
 
-                f16x2 dg0 = dpp_f16x2<0x118>(lh0)                        + dpp_f16x2<0x108>(lh0) + dpp_f16x2<0x118>(lh1);
-                f16x2 dg1 = dpp_f16x2<0x118>(lh1) + dpp_f16x2<0x108>(lh0) + dpp_f16x2<0x108>(lh1) + dpp_f16x2<0x118>(lh2);
-                f16x2 dg2 = dpp_f16x2<0x118>(lh2) + dpp_f16x2<0x108>(lh1) + dpp_f16x2<0x108>(lh2) + dpp_f16x2<0x118>(lh3);
-                f16x2 dg3 = dpp_f16x2<0x118>(lh3) + dpp_f16x2<0x108>(lh2) + dpp_f16x2<0x108>(lh3);
-
-                uint16_t d01, d23, d45;
-                __builtin_memcpy(&d01, dw + c0 * 3 + 0, 2);
-                __builtin_memcpy(&d23, dw + c0 * 3 + 2, 2);
-                __builtin_memcpy(&d45, dw + c0 * 3 + 4, 2);
-                f16x2 sc_dw2 = v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_DW_W + c0);
-                f16x2 kc = i8x2_u16_to_f16x2(((uint32_t)d01 & 0xFFu) | ((uint32_t)d23 & 0xFF00u)) * sc_dw2;
-                f16x2 ko = i8x2_u16_to_f16x2(((uint32_t)d01 >> 8)    | (((uint32_t)d45 & 0xFFu) << 8)) * sc_dw2;
-                f16x2 kd = i8x2_u16_to_f16x2(((uint32_t)d23 & 0xFFu) | ((uint32_t)d45 & 0xFF00u)) * sc_dw2;
-                f16x2 d0 = n0 * kc + (lh0 + lv0) * ko + dg0 * kd;
-                f16x2 d1 = n1 * kc + (lh1 + lv1) * ko + dg1 * kd;
-                f16x2 d2 = n2 * kc + (lh2 + lv2) * ko + dg2 * kd;
-                f16x2 d3 = n3 * kc + (lh3 + lv3) * ko + dg3 * kd;
-
-                f16x2 aw_dg = ld_i8x2_as_f16x2(ax + 2 * C + c0) * sc_ax2_2;
-                add_diag_axial_dpp_f16x2(n0, n1, n2, n3, sq16, rb, col, aw_dg, d0, d1, d2, d3);
+                f16x2 lh01 = lh0 + lh1, lh12 = lh1 + lh2, lh23 = lh2 + lh3;
+                f16x2 dg0 = dpp_shl8_shr8_f16x2(lh0,  lh01);
+                f16x2 dg1 = dpp_shl8_shr8_f16x2(lh01, lh12);
+                f16x2 dg2 = dpp_shl8_shr8_f16x2(lh12, lh23);
+                f16x2 dg3 = dpp_shl8_shr8_f16x2(lh23, lh3);
 
                 auto rsum8 = [](f16x2 v) -> f16x2 {
                     v += dpp_f16x2<0x0B1>(v);
@@ -716,36 +789,29 @@ __device__ __forceinline__ void eval_one_board_v29(
                     return v;
                 };
                 f16x2 rs0 = rsum8(n0), rs1 = rsum8(n1), rs2 = rsum8(n2), rs3 = rsum8(n3);
-                f16x2 cs = n0 + n1 + n2 + n3;
-                cs += dpp_f16x2<0x118>(cs) + dpp_f16x2<0x108>(cs);
-                f16x2 gs = rs0 + rs1 + rs2 + rs3;
-                gs += dpp_f16x2<0x118>(gs) + dpp_f16x2<0x108>(gs);
+                f16x2 cs = n01 + n23;
+                cs += dpp_shl8_shr8_f16x2(cs, cs);
+                f16x2 gs = (rs0 + rs1) + (rs2 + rs3);
+                gs += dpp_shl8_shr8_f16x2(gs, gs);
 
-                f16x2 aw_rc  = ld_i8x2_as_f16x2(ax + c0)     * sc_ax0_2;
-                f16x2 aw_g   = ld_i8x2_as_f16x2(ax + C + c0) * sc_ax1_2;
-                f16x2 db2    = ld_i8x2_as_f16x2(db + c0)     * sc_db_2;
-                f16x2 shared = (cs * c_18) * aw_rc + (gs * c_164) * aw_g + db2;
-                f16x2 gamma  = c1_2 + ld_i8x2_as_f16x2(tg + c0) * sc_tg_2
-                             + (ld_i8x2_as_f16x2(fgw + c0)     * sc_fg0_2) * ph_2
-                             + (ld_i8x2_as_f16x2(fgw + C + c0) * sc_fg1_2) * ph2_2;
-                f16x2 beta   = ld_i8x2_as_f16x2(tb + c0) * sc_tb_2
-                             + (ld_i8x2_as_f16x2(phw + c0)     * sc_ph0_2) * ph_2
-                             + (ld_i8x2_as_f16x2(phw + C + c0) * sc_ph1_2) * ph2_2;
+                f16x2 shared = cs * aw_rc_g + (gs * c_164) * aw_g_g + bet;
+                f16x2 d0 = shared + n0 * kc + (lh0 + lv0) * ko + dg0 * kd + rs0 * aw_rc_g;
+                f16x2 d1 = shared + n1 * kc + (lh1 + lv1) * ko + dg1 * kd + rs1 * aw_rc_g;
+                f16x2 d2 = shared + n2 * kc + (lh2 + lv2) * ko + dg2 * kd + rs2 * aw_rc_g;
+                f16x2 d3 = shared + n3 * kc + (lh3 + lv3) * ko + dg3 * kd + rs3 * aw_rc_g;
 
-                push_rot_f16x2(u0w0, u0w1, u0w2, u0w3, hswish_f16x2((d0 + (rs0 * c_18) * aw_rc + shared) * gamma + beta));
-                push_rot_f16x2(u1w0, u1w1, u1w2, u1w3, hswish_f16x2((d1 + (rs1 * c_18) * aw_rc + shared) * gamma + beta));
-                push_rot_f16x2(u2w0, u2w1, u2w2, u2w3, hswish_f16x2((d2 + (rs2 * c_18) * aw_rc + shared) * gamma + beta));
-                push_rot_f16x2(u3w0, u3w1, u3w2, u3w3, hswish_f16x2((d3 + (rs3 * c_18) * aw_rc + shared) * gamma + beta));
+                add_diag_axial_dpp_f16x2(n0, n1, n2, n3, sq16, col, aw_dg_g, d0, d1, d2, d3);
+
+                push_rot_f16x2(u0w0, u0w1, u0w2, u0w3, hswish_f16x2(d0));
+                push_rot_f16x2(u1w0, u1w1, u1w2, u1w3, hswish_f16x2(d1));
+                push_rot_f16x2(u2w0, u2w1, u2w2, u2w3, hswish_f16x2(d2));
+                push_rot_f16x2(u3w0, u3w1, u3w2, u3w3, hswish_f16x2(d3));
             }
             {
-                uint32_t rx0[4] = {x0w0, x0w1, x0w2, x0w3}; __builtin_memcpy(&x[0][ck], rx0, 16);
-                uint32_t rx1[4] = {x1w0, x1w1, x1w2, x1w3}; __builtin_memcpy(&x[1][ck], rx1, 16);
-                uint32_t rx2[4] = {x2w0, x2w1, x2w2, x2w3}; __builtin_memcpy(&x[2][ck], rx2, 16);
-                uint32_t rx3[4] = {x3w0, x3w1, x3w2, x3w3}; __builtin_memcpy(&x[3][ck], rx3, 16);
-                uint32_t t0[4]  = {u0w0, u0w1, u0w2, u0w3}; __builtin_memcpy(&u[0][ck], t0, 16);
-                uint32_t t1[4]  = {u1w0, u1w1, u1w2, u1w3}; __builtin_memcpy(&u[1][ck], t1, 16);
-                uint32_t t2[4]  = {u2w0, u2w1, u2w2, u2w3}; __builtin_memcpy(&u[2][ck], t2, 16);
-                uint32_t t3[4]  = {u3w0, u3w1, u3w2, u3w3}; __builtin_memcpy(&u[3][ck], t3, 16);
+                uint32_t t0[4] = {u0w0, u0w1, u0w2, u0w3}; __builtin_memcpy(&u[0][ck], t0, 16);
+                uint32_t t1[4] = {u1w0, u1w1, u1w2, u1w3}; __builtin_memcpy(&u[1][ck], t1, 16);
+                uint32_t t2[4] = {u2w0, u2w1, u2w2, u2w3}; __builtin_memcpy(&u[2][ck], t2, 16);
+                uint32_t t3[4] = {u3w0, u3w1, u3w2, u3w3}; __builtin_memcpy(&u[3][ck], t3, 16);
             }
         }
 
@@ -854,7 +920,7 @@ __device__ __forceinline__ void eval_one_board_v29(
             run_pw_q4();
         }
 
-        // 3c. Packed f16x2 Post-PW2 Rank-4 SE Gate on ALL 6 ticks (fdot2 SE1/SE2 + 1-insn v_rcp_f32 sigmoid!)
+        // 3c. Packed f16x2 Post-PW2 Rank-4 SE Gate (unrolled k=0..3 -> 0 v_mov_b32 rotations, ds_load_b64!)
         {
             int s_idx = tick;
             const int8_t* se1_0 = wb + L::se_w1_off(s_idx);
@@ -862,41 +928,49 @@ __device__ __forceinline__ void eval_one_board_v29(
             const int8_t* se1_2 = se1_0 + 2 * L::SE_IN;
             const int8_t* se1_3 = se1_0 + 3 * L::SE_IN;
             const int8_t* se2   = wb + L::se_w2_off(s_idx);
+            auto pair_of = [](const f16x8& v, int k) -> f16x2 { return {v[k * 2], v[k * 2 + 1]}; };
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
+                const int cb = ck * 16 + khalf;
                 f16x8 ys = (y_f16[0][ck] + y_f16[1][ck]) + (y_f16[2][ck] + y_f16[3][ck]);
-                uint32_t ysw0, ysw1, ysw2, ysw3;
-                {
-                    uint32_t tmp[4];
-                    __builtin_memcpy(tmp, &ys, 16); ysw0=tmp[0]; ysw1=tmp[1]; ysw2=tmp[2]; ysw3=tmp[3];
-                }
-                #pragma unroll 1
+                f16x8 v_pb2 = ld_w_i8_as_f16x8<0>(pb2,   0, cb, 0);
+                f16x8 v_s0  = ld_w_i8_as_f16x8<0>(se1_0, 0, cb, 0);
+                f16x8 v_s1  = ld_w_i8_as_f16x8<0>(se1_1, 0, cb, 0);
+                f16x8 v_s2  = ld_w_i8_as_f16x8<0>(se1_2, 0, cb, 0);
+                f16x8 v_s3  = ld_w_i8_as_f16x8<0>(se1_3, 0, cb, 0);
+                #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    int c0 = ck * 16 + khalf + k * 2;
-                    f16x2 s64   = stripe16_sum_f16x2(pop_rot_f16x2(ysw0, ysw1, ysw2, ysw3) * c_164);
+                    int c0 = cb + k * 2;
+                    f16x2 s64   = stripe16_sum_f16x2(pair_of(ys, k) * c_164);
                     f16x2 sc2_2 = v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_PW2_W + c0) * pw2_sc_mul_2;
-                    f16x2 ym2   = s64 * sc2_2 + ld_i8x2_as_f16x2(pb2 + c0) * sc_b2_2;
-                    a0 = __builtin_amdgcn_fdot2(ym2, ld_i8x2_as_f16x2(se1_0 + c0), a0, false);
-                    a1 = __builtin_amdgcn_fdot2(ym2, ld_i8x2_as_f16x2(se1_1 + c0), a1, false);
-                    a2 = __builtin_amdgcn_fdot2(ym2, ld_i8x2_as_f16x2(se1_2 + c0), a2, false);
-                    a3 = __builtin_amdgcn_fdot2(ym2, ld_i8x2_as_f16x2(se1_3 + c0), a3, false);
+                    f16x2 ym2   = s64 * sc2_2 + pair_of(v_pb2, k) * sc_b2_2;
+                    a0 = __builtin_amdgcn_fdot2(ym2, pair_of(v_s0, k), a0, false);
+                    a1 = __builtin_amdgcn_fdot2(ym2, pair_of(v_s1, k), a1, false);
+                    a2 = __builtin_amdgcn_fdot2(ym2, pair_of(v_s2, k), a2, false);
+                    a3 = __builtin_amdgcn_fdot2(ym2, pair_of(v_s3, k), a3, false);
                 }
             }
             a0 += swap16_f32(a0); a1 += swap16_f32(a1);
             a2 += swap16_f32(a2); a3 += swap16_f32(a3);
-            a0 += (float)se1_0[C+0] * phase  + (float)se1_0[C+1] * phase2
-                + (float)se1_0[C+2] * g_ctx0 + (float)se1_0[C+3] * g_ctx1 + (float)se1_0[C+4] * g_ctx2
-                + (float)se1_0[C+5] * g_ctx3 + (float)se1_0[C+6] * g_ctx4 + (float)se1_0[C+7] * g_ctx5;
-            a1 += (float)se1_1[C+0] * phase  + (float)se1_1[C+1] * phase2
-                + (float)se1_1[C+2] * g_ctx0 + (float)se1_1[C+3] * g_ctx1 + (float)se1_1[C+4] * g_ctx2
-                + (float)se1_1[C+5] * g_ctx3 + (float)se1_1[C+6] * g_ctx4 + (float)se1_1[C+7] * g_ctx5;
-            a2 += (float)se1_2[C+0] * phase  + (float)se1_2[C+1] * phase2
-                + (float)se1_2[C+2] * g_ctx0 + (float)se1_2[C+3] * g_ctx1 + (float)se1_2[C+4] * g_ctx2
-                + (float)se1_2[C+5] * g_ctx3 + (float)se1_2[C+6] * g_ctx4 + (float)se1_2[C+7] * g_ctx5;
-            a3 += (float)se1_3[C+0] * phase  + (float)se1_3[C+1] * phase2
-                + (float)se1_3[C+2] * g_ctx0 + (float)se1_3[C+3] * g_ctx1 + (float)se1_3[C+4] * g_ctx2
-                + (float)se1_3[C+5] * g_ctx3 + (float)se1_3[C+6] * g_ctx4 + (float)se1_3[C+7] * g_ctx5;
+            {
+                const f16x2 cx0 = {(_Float16)phase,  (_Float16)phase2};
+                const f16x2 cx1 = {(_Float16)g_ctx0, (_Float16)g_ctx1};
+                const f16x2 cx2 = {(_Float16)g_ctx2, (_Float16)g_ctx3};
+                const f16x2 cx3 = {(_Float16)g_ctx4, (_Float16)g_ctx5};
+                auto dot_ctx8 = [&](const int8_t* ptr, float acc) -> float {
+                    f16x8 w = ld_w_i8_as_f16x8<0>(ptr, 0, C, 0);
+                    acc = __builtin_amdgcn_fdot2(pair_of(w, 0), cx0, acc, false);
+                    acc = __builtin_amdgcn_fdot2(pair_of(w, 1), cx1, acc, false);
+                    acc = __builtin_amdgcn_fdot2(pair_of(w, 2), cx2, acc, false);
+                    acc = __builtin_amdgcn_fdot2(pair_of(w, 3), cx3, acc, false);
+                    return acc;
+                };
+                a0 = dot_ctx8(se1_0, a0);
+                a1 = dot_ctx8(se1_1, a1);
+                a2 = dot_ctx8(se1_2, a2);
+                a3 = dot_ctx8(se1_3, a3);
+            }
             float sh0 = readlane_f32(hswish_f32(a0 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 0)), 0);
             float sh1 = readlane_f32(hswish_f32(a1 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 1)), 0);
             float sh2 = readlane_f32(hswish_f32(a2 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 2)), 0);
@@ -906,120 +980,103 @@ __device__ __forceinline__ void eval_one_board_v29(
 
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
-                uint32_t y0w0, y0w1, y0w2, y0w3, y1w0, y1w1, y1w2, y1w3;
-                uint32_t y2w0, y2w1, y2w2, y2w3, y3w0, y3w1, y3w2, y3w3;
-                uint32_t x0w0, x0w1, x0w2, x0w3, x1w0, x1w1, x1w2, x1w3;
-                uint32_t x2w0, x2w1, x2w2, x2w3, x3w0, x3w1, x3w2, x3w3;
-                {
-                    uint32_t tmp[4];
-                    __builtin_memcpy(tmp, &y_f16[0][ck], 16); y0w0=tmp[0]; y0w1=tmp[1]; y0w2=tmp[2]; y0w3=tmp[3];
-                    __builtin_memcpy(tmp, &y_f16[1][ck], 16); y1w0=tmp[0]; y1w1=tmp[1]; y1w2=tmp[2]; y1w3=tmp[3];
-                    __builtin_memcpy(tmp, &y_f16[2][ck], 16); y2w0=tmp[0]; y2w1=tmp[1]; y2w2=tmp[2]; y2w3=tmp[3];
-                    __builtin_memcpy(tmp, &y_f16[3][ck], 16); y3w0=tmp[0]; y3w1=tmp[1]; y3w2=tmp[2]; y3w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[0][ck], 16); x0w0=tmp[0]; x0w1=tmp[1]; x0w2=tmp[2]; x0w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[1][ck], 16); x1w0=tmp[0]; x1w1=tmp[1]; x1w2=tmp[2]; x1w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[2][ck], 16); x2w0=tmp[0]; x2w1=tmp[1]; x2w2=tmp[2]; x2w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[3][ck], 16); x3w0=tmp[0]; x3w1=tmp[1]; x3w2=tmp[2]; x3w3=tmp[3];
-                }
-                uint32_t r0w0=0, r0w1=0, r0w2=0, r0w3=0, r1w0=0, r1w1=0, r1w2=0, r1w3=0;
-                uint32_t r2w0=0, r2w1=0, r2w2=0, r2w3=0, r3w0=0, r3w1=0, r3w2=0, r3w3=0;
-                #pragma unroll 1
+                const int cb = ck * 16 + khalf;
+                f16x8 v_pb2 = ld_w_i8_as_f16x8<0>(pb2, 0, cb, 0);
+                #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    int c0 = ck * 16 + khalf + k * 2, c1 = c0 + 1;
-                    uint32_t w0 = *reinterpret_cast<const uint32_t*>(se2 + c0 * 4);
-                    uint32_t w1 = *reinterpret_cast<const uint32_t*>(se2 + c1 * 4);
+                    int c0 = cb + k * 2, c1 = c0 + 1;
+                    uint64_t w01 = *reinterpret_cast<const uint64_t*>(se2 + c0 * 4);
                     f16x2 w0_lo, w0_hi, w1_lo, w1_hi;
-                    i8x4_u32_to_f16x2(w0, w0_lo, w0_hi);
-                    i8x4_u32_to_f16x2(w1, w1_lo, w1_hi);
+                    i8x4_u32_to_f16x2((uint32_t)w01,         w0_lo, w0_hi);
+                    i8x4_u32_to_f16x2((uint32_t)(w01 >> 32), w1_lo, w1_hi);
                     float z0 = __builtin_amdgcn_fdot2(w0_hi, sh23, __builtin_amdgcn_fdot2(w0_lo, sh01, 0.0f, false), false)
                              * v28_sc(sc_u16, L::se_sc_w2(s_idx) + c0);
                     float z1 = __builtin_amdgcn_fdot2(w1_hi, sh23, __builtin_amdgcn_fdot2(w1_lo, sh01, 0.0f, false), false)
                              * v28_sc(sc_u16, L::se_sc_w2(s_idx) + c1);
-                    // 1-insn v_rcp_f32 (24-bit mantissa vs FP16 10-bit -> 0.0 FP16 error, kills 33 insns/k IEEE div!)
                     f16x2 gate2 = {
                         (_Float16)(2.0f * __builtin_amdgcn_rcpf(1.0f + __expf(-z0))),
                         (_Float16)(2.0f * __builtin_amdgcn_rcpf(1.0f + __expf(-z1)))
                     };
                     f16x2 g_sc = gate2 * (v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_PW2_W + c0) * pw2_sc_mul_2);
-                    f16x2 g_bv = gate2 * (ld_i8x2_as_f16x2(pb2 + c0) * sc_b2_2);
-                    push_rot_f16x2(r0w0, r0w1, r0w2, r0w3, pop_rot_f16x2(y0w0, y0w1, y0w2, y0w3) * g_sc + (pop_rot_f16x2(x0w0, x0w1, x0w2, x0w3) + g_bv));
-                    push_rot_f16x2(r1w0, r1w1, r1w2, r1w3, pop_rot_f16x2(y1w0, y1w1, y1w2, y1w3) * g_sc + (pop_rot_f16x2(x1w0, x1w1, x1w2, x1w3) + g_bv));
-                    push_rot_f16x2(r2w0, r2w1, r2w2, r2w3, pop_rot_f16x2(y2w0, y2w1, y2w2, y2w3) * g_sc + (pop_rot_f16x2(x2w0, x2w1, x2w2, x2w3) + g_bv));
-                    push_rot_f16x2(r3w0, r3w1, r3w2, r3w3, pop_rot_f16x2(y3w0, y3w1, y3w2, y3w3) * g_sc + (pop_rot_f16x2(x3w0, x3w1, x3w2, x3w3) + g_bv));
-                }
-                {
-                    uint32_t t0[4] = {r0w0, r0w1, r0w2, r0w3}; __builtin_memcpy(&x[0][ck], t0, 16);
-                    uint32_t t1[4] = {r1w0, r1w1, r1w2, r1w3}; __builtin_memcpy(&x[1][ck], t1, 16);
-                    uint32_t t2[4] = {r2w0, r2w1, r2w2, r2w3}; __builtin_memcpy(&x[2][ck], t2, 16);
-                    uint32_t t3[4] = {r3w0, r3w1, r3w2, r3w3}; __builtin_memcpy(&x[3][ck], t3, 16);
+                    f16x2 g_bv = gate2 * (pair_of(v_pb2, k) * sc_b2_2);
+                    #pragma unroll
+                    for (int st = 0; st < 4; ++st) {
+                        f16x2 xv = pair_of(x[st][ck], k);
+                        f16x2 yv = pair_of(y_f16[st][ck], k);
+                        f16x2 rv = yv * g_sc + (xv + g_bv);
+                        x[st][ck][k * 2]     = rv[0];
+                        x[st][ck][k * 2 + 1] = rv[1];
+                    }
                 }
             }
         }
 
-        // Mid-Trunk D4-Orbit PE after tick == 2 (y_f16 is dead! Compact #pragma unroll 1 f16x2 -> -600 insns!)
+        // Mid-Trunk D4-Orbit PE after tick == 2 (packed ds_load_b64 + unrolled f16x2, 0 v_mov rotations!)
         if (tick == L::MID_TICK) {
             int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
             int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
-            float sm0_0 = v28_sc(sc_u16, L::SC_MID_POS_B + orb0), sm1_0 = v28_sc(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb0) * phase;
-            float sm0_1 = v28_sc(sc_u16, L::SC_MID_POS_B + orb1), sm1_1 = v28_sc(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb1) * phase;
-            float sm0_2 = v28_sc(sc_u16, L::SC_MID_POS_B + orb2), sm1_2 = v28_sc(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb2) * phase;
-            float sm0_3 = v28_sc(sc_u16, L::SC_MID_POS_B + orb3), sm1_3 = v28_sc(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb3) * phase;
+            f16x2 sm0_0 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb0);
+            f16x2 sm1_0 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb0) * ph_2;
+            f16x2 sm0_1 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb1);
+            f16x2 sm1_1 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb1) * ph_2;
+            f16x2 sm0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb2);
+            f16x2 sm1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb2) * ph_2;
+            f16x2 sm0_3 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb3);
+            f16x2 sm1_3 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb3) * ph_2;
             const int8_t* m0_0 = wb + L::OFF_MID_POS_B + orb0 * C, *m1_0 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb0) * C;
             const int8_t* m0_1 = wb + L::OFF_MID_POS_B + orb1 * C, *m1_1 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb1) * C;
             const int8_t* m0_2 = wb + L::OFF_MID_POS_B + orb2 * C, *m1_2 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb2) * C;
             const int8_t* m0_3 = wb + L::OFF_MID_POS_B + orb3 * C, *m1_3 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb3) * C;
+            auto add_mid = [](f16x8& dst, const f16x8& a, const f16x8& b, f16x2 sa, f16x2 sb) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    f16x2 dv = {dst[k*2], dst[k*2+1]};
+                    f16x2 av = {a[k*2],   a[k*2+1]};
+                    f16x2 bv = {b[k*2],   b[k*2+1]};
+                    dv += av * sa + bv * sb;
+                    dst[k*2] = dv[0]; dst[k*2+1] = dv[1];
+                }
+            };
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
-                uint32_t x0w0, x0w1, x0w2, x0w3, x1w0, x1w1, x1w2, x1w3;
-                uint32_t x2w0, x2w1, x2w2, x2w3, x3w0, x3w1, x3w2, x3w3;
-                {
-                    uint32_t tmp[4];
-                    __builtin_memcpy(tmp, &x[0][ck], 16); x0w0=tmp[0]; x0w1=tmp[1]; x0w2=tmp[2]; x0w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[1][ck], 16); x1w0=tmp[0]; x1w1=tmp[1]; x1w2=tmp[2]; x1w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[2][ck], 16); x2w0=tmp[0]; x2w1=tmp[1]; x2w2=tmp[2]; x2w3=tmp[3];
-                    __builtin_memcpy(tmp, &x[3][ck], 16); x3w0=tmp[0]; x3w1=tmp[1]; x3w2=tmp[2]; x3w3=tmp[3];
-                }
-                uint32_t r0w0=0, r0w1=0, r0w2=0, r0w3=0, r1w0=0, r1w1=0, r1w2=0, r1w3=0;
-                uint32_t r2w0=0, r2w1=0, r2w2=0, r2w3=0, r3w0=0, r3w1=0, r3w2=0, r3w3=0;
-                #pragma unroll 1
-                for (int k = 0; k < 4; ++k) {
-                    int c0 = ck * 16 + khalf + k * 2, c1 = c0 + 1;
-                    f16x2 mv0 = {(_Float16)fmaf((float)m0_0[c0], sm0_0, (float)m1_0[c0] * sm1_0), (_Float16)fmaf((float)m0_0[c1], sm0_0, (float)m1_0[c1] * sm1_0)};
-                    f16x2 mv1 = {(_Float16)fmaf((float)m0_1[c0], sm0_1, (float)m1_1[c0] * sm1_1), (_Float16)fmaf((float)m0_1[c1], sm0_1, (float)m1_1[c1] * sm1_1)};
-                    f16x2 mv2 = {(_Float16)fmaf((float)m0_2[c0], sm0_2, (float)m1_2[c0] * sm1_2), (_Float16)fmaf((float)m0_2[c1], sm0_2, (float)m1_2[c1] * sm1_2)};
-                    f16x2 mv3 = {(_Float16)fmaf((float)m0_3[c0], sm0_3, (float)m1_3[c0] * sm1_3), (_Float16)fmaf((float)m0_3[c1], sm0_3, (float)m1_3[c1] * sm1_3)};
-                    push_rot_f16x2(r0w0, r0w1, r0w2, r0w3, pop_rot_f16x2(x0w0, x0w1, x0w2, x0w3) + mv0);
-                    push_rot_f16x2(r1w0, r1w1, r1w2, r1w3, pop_rot_f16x2(x1w0, x1w1, x1w2, x1w3) + mv1);
-                    push_rot_f16x2(r2w0, r2w1, r2w2, r2w3, pop_rot_f16x2(x2w0, x2w1, x2w2, x2w3) + mv2);
-                    push_rot_f16x2(r3w0, r3w1, r3w2, r3w3, pop_rot_f16x2(x3w0, x3w1, x3w2, x3w3) + mv3);
-                }
-                {
-                    uint32_t t0[4] = {r0w0, r0w1, r0w2, r0w3}; __builtin_memcpy(&x[0][ck], t0, 16);
-                    uint32_t t1[4] = {r1w0, r1w1, r1w2, r1w3}; __builtin_memcpy(&x[1][ck], t1, 16);
-                    uint32_t t2[4] = {r2w0, r2w1, r2w2, r2w3}; __builtin_memcpy(&x[2][ck], t2, 16);
-                    uint32_t t3[4] = {r3w0, r3w1, r3w2, r3w3}; __builtin_memcpy(&x[3][ck], t3, 16);
-                }
+                const int cb = ck * 16 + khalf;
+                add_mid(x[0][ck], ld_w_i8_as_f16x8<0>(m0_0, 0, cb, 0), ld_w_i8_as_f16x8<0>(m1_0, 0, cb, 0), sm0_0, sm1_0);
+                add_mid(x[1][ck], ld_w_i8_as_f16x8<0>(m0_1, 0, cb, 0), ld_w_i8_as_f16x8<0>(m1_1, 0, cb, 0), sm0_1, sm1_1);
+                add_mid(x[2][ck], ld_w_i8_as_f16x8<0>(m0_2, 0, cb, 0), ld_w_i8_as_f16x8<0>(m1_2, 0, cb, 0), sm0_2, sm1_2);
+                add_mid(x[3][ck], ld_w_i8_as_f16x8<0>(m0_3, 0, cb, 0), ld_w_i8_as_f16x8<0>(m1_3, 0, cb, 0), sm0_3, sm1_3);
             }
         }
     }
 
-    // 4. Final RMSNorm (v_dot2_f32_f16)
+    // 4. Final RMSNorm (v_dot2_f32_f16 + packed ds_load_b64 f16x2!)
     {
-        float sc_frg = v28_sc(sc_u16, L::SC_FINAL_RMS);
+        const f16x2 sc_frg_2 = v28_sc_f16x2_splat(sc_u16, L::SC_FINAL_RMS);
         const int8_t* frg = wb + L::OFF_FINAL_RMS;
+        f16x8 frg_v[CK];
+        #pragma unroll
+        for (int ck = 0; ck < CK; ++ck) {
+            f16x8 v = ld_w_i8_as_f16x8<0>(frg, 0, ck * 16 + khalf, 0);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                f16x2 p = f16x2{v[k*2], v[k*2+1]} * sc_frg_2;
+                v[k*2] = p[0]; v[k*2+1] = p[1];
+            }
+            frg_v[ck] = v;
+        }
         #pragma unroll
         for (int st = 0; st < 4; ++st) {
             float ss = 0.0f;
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) ss = fdot2_sum_sq_f16x8(x[st][ck], ss);
             ss += swap16_f32(ss);
-            float inv = rsqrtf(ss * (1.0f / (float)C) + 1e-5f);
+            _Float16 inv_h = (_Float16)rsqrtf(ss * (1.0f / (float)C) + 1e-5f);
+            f16x2 inv_2 = {inv_h, inv_h};
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    int ch = ck * 16 + khalf + i;
-                    x[st][ck][i] = (_Float16)((float)x[st][ck][i] * inv * ((float)frg[ch] * sc_frg));
+                for (int k = 0; k < 4; ++k) {
+                    f16x2 xv = f16x2{x[st][ck][k*2], x[st][ck][k*2+1]} * (f16x2{frg_v[ck][k*2], frg_v[ck][k*2+1]} * inv_2);
+                    x[st][ck][k*2] = xv[0]; x[st][ck][k*2+1] = xv[1];
                 }
             }
         }
@@ -1053,15 +1110,20 @@ __device__ __forceinline__ void eval_one_board_v29(
                          + pb4_p * (float)wb[L::OFF_POL_B2 + 4] + pb5_p * (float)wb[L::OFF_POL_B2 + 5]) * sc_pb2;
 
             float sp0 = 0.0f, sp1 = 0.0f;
-            #pragma unroll
-            for (int ck = 0; ck < CK; ++ck) {
+            {
+                const f16x2 c_164_p = {(_Float16)(1.0f / 64.0f), (_Float16)(1.0f / 64.0f)};
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    int cc = ck * 16 + khalf + i;
-                    float sm = stripe16_sum((float)x[0][ck][i] + (float)x[1][ck][i]
-                                          + (float)x[2][ck][i] + (float)x[3][ck][i]) * (1.0f / 64.0f);
-                    sp0 = fmaf(sm, (float)pxm[cc], sp0);
-                    sp1 = fmaf(sm, (float)pxm[C + cc], sp1);
+                for (int ck = 0; ck < CK; ++ck) {
+                    const int cb = ck * 16 + khalf;
+                    f16x8 xs = (x[0][ck] + x[1][ck]) + (x[2][ck] + x[3][ck]);
+                    f16x8 p0 = ld_w_i8_as_f16x8<0>(pxm,     0, cb, 0);
+                    f16x8 p1 = ld_w_i8_as_f16x8<0>(pxm + C, 0, cb, 0);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        f16x2 sm = stripe16_sum_f16x2(f16x2{xs[k*2], xs[k*2+1]} * c_164_p);
+                        sp0 = __builtin_amdgcn_fdot2(sm, f16x2{p0[k*2], p0[k*2+1]}, sp0, false);
+                        sp1 = __builtin_amdgcn_fdot2(sm, f16x2{p1[k*2], p1[k*2+1]}, sp1, false);
+                    }
                 }
             }
             sp0 = readlane_f32(fast_tanh_f32((sp0 + swap16_f32(sp0)) * v28_sc(sc_u16, L::SC_POL_XM_W1 + 0)), 0);
@@ -1074,9 +1136,39 @@ __device__ __forceinline__ void eval_one_board_v29(
             float ps_w4 = pb4_p * v28_sc(sc_u16, L::SC_POL_W2 + 4);
             float ps_w5 = pb5_p * v28_sc(sc_u16, L::SC_POL_W2 + 5);
 
+            const f16x2 ps_w0_2 = {(_Float16)ps_w0, (_Float16)ps_w0};
+            const f16x2 ps_w1_2 = {(_Float16)ps_w1, (_Float16)ps_w1};
+            const f16x2 ps_w2_2 = {(_Float16)ps_w2, (_Float16)ps_w2};
+            const f16x2 ps_w3_2 = {(_Float16)ps_w3, (_Float16)ps_w3};
+            const f16x2 ps_w4_2 = {(_Float16)ps_w4, (_Float16)ps_w4};
+            const f16x2 ps_w5_2 = {(_Float16)ps_w5, (_Float16)ps_w5};
+            const f16x2 pfg0_s  = {(_Float16)(phase  * sc_pfg0), (_Float16)(phase  * sc_pfg0)};
+            const f16x2 pfg1_s  = {(_Float16)(phase2 * sc_pfg1), (_Float16)(phase2 * sc_pfg1)};
+            const f16x2 pph0_s  = {(_Float16)(phase  * sc_pph0), (_Float16)(phase  * sc_pph0)};
+            const f16x2 pph1_s  = {(_Float16)(phase2 * sc_pph1), (_Float16)(phase2 * sc_pph1)};
+            const f16x2 c1_p    = {(_Float16)1.0f, (_Float16)1.0f};
+            const f16x2 c8_p    = {(_Float16)8.0f, (_Float16)8.0f};
+            const f16x2 pcx0    = {(_Float16)sp0,    (_Float16)sp1};
+            const f16x2 pcx1    = {(_Float16)g_ctx0, (_Float16)g_ctx1};
+            const f16x2 pcx2    = {(_Float16)g_ctx2, (_Float16)g_ctx3};
+            const f16x2 pcx3    = {(_Float16)g_ctx4, (_Float16)g_ctx5};
+            auto pair_of_p = [](const f16x8& v, int k) -> f16x2 { return {v[k * 2], v[k * 2 + 1]}; };
+
+            int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
+            int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
+            const f16x2 sc_pe0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb0) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb0) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb1) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb1) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe2_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb2) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl2_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb2) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe3_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb3) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl3_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb3) * f16x2{(_Float16)w_late, (_Float16)w_late};
+
             #pragma unroll 1
             for (int pt = 0; pt < 2; ++pt) {
                 int m_base = pt * 16;
+                int cb_m   = m_base + khalf;
                 f16x8 pc0 = {0,0,0,0,0,0,0,0}, pc1 = {0,0,0,0,0,0,0,0};
                 f16x8 pc2 = {0,0,0,0,0,0,0,0}, pc3 = {0,0,0,0,0,0,0,0};
                 #pragma unroll
@@ -1088,54 +1180,54 @@ __device__ __forceinline__ void eval_one_board_v29(
                     pc3 = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32_gfx12(wm, x[3][ck], pc3);
                 }
 
-                uint32_t c0w0, c0w1, c0w2, c0w3, c1w0, c1w1, c1w2, c1w3;
-                uint32_t c2w0, c2w1, c2w2, c2w3, c3w0, c3w1, c3w2, c3w3;
-                {
-                    uint32_t tmp[4];
-                    __builtin_memcpy(tmp, &pc0, 16); c0w0=tmp[0]; c0w1=tmp[1]; c0w2=tmp[2]; c0w3=tmp[3];
-                    __builtin_memcpy(tmp, &pc1, 16); c1w0=tmp[0]; c1w1=tmp[1]; c1w2=tmp[2]; c1w3=tmp[3];
-                    __builtin_memcpy(tmp, &pc2, 16); c2w0=tmp[0]; c2w1=tmp[1]; c2w2=tmp[2]; c2w3=tmp[3];
-                    __builtin_memcpy(tmp, &pc3, 16); c3w0=tmp[0]; c3w1=tmp[1]; c3w2=tmp[2]; c3w3=tmp[3];
-                }
+                // Coalesced 8-byte LDS loads for all Policy weights (0 ds_load_i8, 0 pop_rot_f16, 2-insn hswish_f16x2!)
+                f16x8 v_w20  = ld_w_i8_as_f16x8<0>(pw2, 0, cb_m, L::POL_H);
+                f16x8 v_w21  = ld_w_i8_as_f16x8<0>(pw2, 1, cb_m, L::POL_H);
+                f16x8 v_w22  = ld_w_i8_as_f16x8<0>(pw2, 2, cb_m, L::POL_H);
+                f16x8 v_w23  = ld_w_i8_as_f16x8<0>(pw2, 3, cb_m, L::POL_H);
+                f16x8 v_w24  = ld_w_i8_as_f16x8<0>(pw2, 4, cb_m, L::POL_H);
+                f16x8 v_w25  = ld_w_i8_as_f16x8<0>(pw2, 5, cb_m, L::POL_H);
+                f16x8 v_fg0  = ld_w_i8_as_f16x8<0>(pfg, 0, cb_m, L::POL_H);
+                f16x8 v_fg1  = ld_w_i8_as_f16x8<0>(pfg, 1, cb_m, L::POL_H);
+                f16x8 v_ph0  = ld_w_i8_as_f16x8<0>(pph, 0, cb_m, L::POL_H);
+                f16x8 v_ph1  = ld_w_i8_as_f16x8<0>(pph, 1, cb_m, L::POL_H);
+                f16x8 v_pe0  = ld_w_i8_as_f16x8<0>(ppb, orb0, cb_m, L::POL_H);
+                f16x8 v_pl0  = ld_w_i8_as_f16x8<0>(ppb, L::ORBITS + orb0, cb_m, L::POL_H);
+                f16x8 v_pe1  = ld_w_i8_as_f16x8<0>(ppb, orb1, cb_m, L::POL_H);
+                f16x8 v_pl1  = ld_w_i8_as_f16x8<0>(ppb, L::ORBITS + orb1, cb_m, L::POL_H);
+                f16x8 v_pe2  = ld_w_i8_as_f16x8<0>(ppb, orb2, cb_m, L::POL_H);
+                f16x8 v_pl2  = ld_w_i8_as_f16x8<0>(ppb, L::ORBITS + orb2, cb_m, L::POL_H);
+                f16x8 v_pe3  = ld_w_i8_as_f16x8<0>(ppb, orb3, cb_m, L::POL_H);
+                f16x8 v_pl3  = ld_w_i8_as_f16x8<0>(ppb, L::ORBITS + orb3, cb_m, L::POL_H);
 
-                int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
-                int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
-                float sc_pe0 = v28_sc(sc_u16, L::SC_POL_POS_B1 + orb0) * w_early;
-                float sc_pl0 = v28_sc(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb0) * w_late;
-                float sc_pe1 = v28_sc(sc_u16, L::SC_POL_POS_B1 + orb1) * w_early;
-                float sc_pl1 = v28_sc(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb1) * w_late;
-                float sc_pe2 = v28_sc(sc_u16, L::SC_POL_POS_B1 + orb2) * w_early;
-                float sc_pl2 = v28_sc(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb2) * w_late;
-                float sc_pe3 = v28_sc(sc_u16, L::SC_POL_POS_B1 + orb3) * w_early;
-                float sc_pl3 = v28_sc(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb3) * w_late;
+                auto ctx_dot = [&](int m_idx) -> float {
+                    f16x8 wc = ld_w_i8_as_f16x8<0>(pctx, m_idx, 0, 8);
+                    float d = __builtin_amdgcn_fdot2(pair_of_p(wc, 0), pcx0, 0.0f, false);
+                    d = __builtin_amdgcn_fdot2(pair_of_p(wc, 1), pcx1, d, false);
+                    d = __builtin_amdgcn_fdot2(pair_of_p(wc, 2), pcx2, d, false);
+                    d = __builtin_amdgcn_fdot2(pair_of_p(wc, 3), pcx3, d, false);
+                    return d * v28_sc(sc_u16, L::SC_POL_CTX_W2 + m_idx);
+                };
 
                 float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f;
-                #pragma unroll 1
-                for (int i = 0; i < 8; ++i) {
-                    int m0 = m_base + khalf + i;
-                    float base_w = ps_w0 * (float)pw2[0 * L::POL_H + m0]
-                                 + ps_w1 * (float)pw2[1 * L::POL_H + m0]
-                                 + ps_w2 * (float)pw2[2 * L::POL_H + m0]
-                                 + ps_w3 * (float)pw2[3 * L::POL_H + m0]
-                                 + ps_w4 * (float)pw2[4 * L::POL_H + m0]
-                                 + ps_w5 * (float)pw2[5 * L::POL_H + m0];
-                    const int8_t* wc = pctx + m0 * 8;
-                    float w2_i = base_w + ((float)wc[0] * sp0 + (float)wc[1] * sp1
-                                         + (float)wc[2] * g_ctx0 + (float)wc[3] * g_ctx1
-                                         + (float)wc[4] * g_ctx2 + (float)wc[5] * g_ctx3
-                                         + (float)wc[6] * g_ctx4 + (float)wc[7] * g_ctx5)
-                                         * v28_sc(sc_u16, L::SC_POL_CTX_W2 + m0);
-                    float g0 = (1.0f + phase * ((float)pfg[m0] * sc_pfg0) + phase2 * ((float)pfg[L::POL_H + m0] * sc_pfg1))
-                             * (v28_sc(sc_u16, L::SC_POL_W1 + m0) * 8.0f);
-                    float b_ph = phase * ((float)pph[m0] * sc_pph0) + phase2 * ((float)pph[L::POL_H + m0] * sc_pph1);
-                    float b0 = b_ph + (float)ppb[orb0 * L::POL_H + m0] * sc_pe0 + (float)ppb[(L::ORBITS + orb0) * L::POL_H + m0] * sc_pl0;
-                    float b1 = b_ph + (float)ppb[orb1 * L::POL_H + m0] * sc_pe1 + (float)ppb[(L::ORBITS + orb1) * L::POL_H + m0] * sc_pl1;
-                    float b2 = b_ph + (float)ppb[orb2 * L::POL_H + m0] * sc_pe2 + (float)ppb[(L::ORBITS + orb2) * L::POL_H + m0] * sc_pl2;
-                    float b3 = b_ph + (float)ppb[orb3 * L::POL_H + m0] * sc_pe3 + (float)ppb[(L::ORBITS + orb3) * L::POL_H + m0] * sc_pl3;
-                    lg0 = fmaf(hswish_f32(fmaf(pop_rot_f16(c0w0, c0w1, c0w2, c0w3), g0, b0)), w2_i, lg0);
-                    lg1 = fmaf(hswish_f32(fmaf(pop_rot_f16(c1w0, c1w1, c1w2, c1w3), g0, b1)), w2_i, lg1);
-                    lg2 = fmaf(hswish_f32(fmaf(pop_rot_f16(c2w0, c2w1, c2w2, c2w3), g0, b2)), w2_i, lg2);
-                    lg3 = fmaf(hswish_f32(fmaf(pop_rot_f16(c3w0, c3w1, c3w2, c3w3), g0, b3)), w2_i, lg3);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int m0 = cb_m + k * 2;
+                    f16x2 bw = pair_of_p(v_w20, k) * ps_w0_2 + pair_of_p(v_w21, k) * ps_w1_2
+                             + pair_of_p(v_w22, k) * ps_w2_2 + pair_of_p(v_w23, k) * ps_w3_2
+                             + pair_of_p(v_w24, k) * ps_w4_2 + pair_of_p(v_w25, k) * ps_w5_2;
+                    f16x2 w2_2 = bw + f16x2{(_Float16)ctx_dot(m0), (_Float16)ctx_dot(m0 + 1)};
+                    f16x2 g2 = (c1_p + pair_of_p(v_fg0, k) * pfg0_s + pair_of_p(v_fg1, k) * pfg1_s)
+                             * (v28_sc_f16x2_pair(sc_u16, L::SC_POL_W1 + m0) * c8_p);
+                    f16x2 bph = pair_of_p(v_ph0, k) * pph0_s + pair_of_p(v_ph1, k) * pph1_s;
+                    f16x2 b0  = bph + pair_of_p(v_pe0, k) * sc_pe0_2 + pair_of_p(v_pl0, k) * sc_pl0_2;
+                    f16x2 b1  = bph + pair_of_p(v_pe1, k) * sc_pe1_2 + pair_of_p(v_pl1, k) * sc_pl1_2;
+                    f16x2 b2  = bph + pair_of_p(v_pe2, k) * sc_pe2_2 + pair_of_p(v_pl2, k) * sc_pl2_2;
+                    f16x2 b3  = bph + pair_of_p(v_pe3, k) * sc_pe3_2 + pair_of_p(v_pl3, k) * sc_pl3_2;
+                    lg0 = __builtin_amdgcn_fdot2(hswish_f16x2(pair_of_p(pc0, k) * g2 + b0), w2_2, lg0, false);
+                    lg1 = __builtin_amdgcn_fdot2(hswish_f16x2(pair_of_p(pc1, k) * g2 + b1), w2_2, lg1, false);
+                    lg2 = __builtin_amdgcn_fdot2(hswish_f16x2(pair_of_p(pc2, k) * g2 + b2), w2_2, lg2, false);
+                    lg3 = __builtin_amdgcn_fdot2(hswish_f16x2(pair_of_p(pc3, k) * g2 + b3), w2_2, lg3, false);
                 }
                 lg0 += swap16_f32(lg0); lg1 += swap16_f32(lg1);
                 lg2 += swap16_f32(lg2); lg3 += swap16_f32(lg3);
