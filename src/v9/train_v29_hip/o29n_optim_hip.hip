@@ -306,6 +306,7 @@ __global__ void k_o29n_adamw_ema_step(
     const float* __restrict__ d_clip_info,
     float lr_oth, float wd_oth,
     float lr_pat, float wd_pat,
+    float lr_pat_d, float wd_pat_d,
     float lr_f0,  float wd_f0,
     float lr_sc,  float wd_sc,
     float beta1, float beta2, float eps,
@@ -324,9 +325,10 @@ __global__ void k_o29n_adamw_ema_step(
 
     float lr = lr_oth, wd = wd_oth;
     float b1_inv = bc1_inv, b2_inv = bc2_inv;
-    if (om.opt_grp == (int)OptGroup::PAT)        { lr = lr_pat; wd = wd_pat; }
-    else if (om.opt_grp == (int)OptGroup::F0)    { lr = lr_f0;  wd = wd_f0;  }
-    else if (om.opt_grp == (int)OptGroup::SCALE) { lr = lr_sc;  wd = wd_sc; b1_inv = sc_bc1_inv; b2_inv = sc_bc2_inv; }
+    if (om.opt_grp == (int)OptGroup::PAT)            { lr = lr_pat;   wd = wd_pat;   }
+    else if (om.opt_grp == (int)OptGroup::PAT_DELTA) { lr = lr_pat_d; wd = wd_pat_d; }
+    else if (om.opt_grp == (int)OptGroup::F0)        { lr = lr_f0;    wd = wd_f0;    }
+    else if (om.opt_grp == (int)OptGroup::SCALE)     { lr = lr_sc;    wd = wd_sc; b1_inv = sc_bc1_inv; b2_inv = sc_bc2_inv; }
 
     const float clip_sc  = d_clip_info[0];
     const float wd_fac   = 1.0f - lr * wd;
@@ -352,11 +354,11 @@ __global__ void k_o29n_adamw_ema_step(
 
 // ============================================================================
 // Kernel 4: GPU-Resident 4-Step Alternating MSE LSQ-NF4 Scale Initializer
-// Grid = 10, Block = 256 (initializes BOTH W and EMA scales at ep == qat_start!)
+// Grid = N_LSQ_MATS, Block = 256 (initializes BOTH W and EMA scales at ep == qat_start!)
 // ============================================================================
 __global__ void k_o29n_init_lsq_nf4_scales(float* __restrict__ params, int n_opt_steps) {
     const int m_id = blockIdx.x;
-    if (m_id >= 10) return;
+    if (m_id >= N_LSQ_MATS) return;
     const DevLsqNf4Meta lm = c_o29n_lsq_meta[m_id];
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -367,18 +369,36 @@ __global__ void k_o29n_init_lsq_nf4_scales(float* __restrict__ params, int n_opt
         for (int k = lane; k < lm.K; k += 32) s = fmaxf(s, fabsf(params[lm.w_off + r * lm.K + k]));
         s = fmaxf(o29n_wave32_max(s), 1e-7f);
 
-        for (int it = 0; it < n_opt_steps; ++it) {
-            float inv_s = 1.0f / fmaxf(s, 1e-7f);
-            float num = 0.0f, den = 0.0f;
-            for (int k = lane; k < lm.K; k += 32) {
-                float w = params[lm.w_off + r * lm.K + k];
-                float q = c_o29n_nf4_lut[o29n_nf4_nearest(w * inv_s)];
-                num = fmaf(w, q, num);
-                den = fmaf(q, q, den);
+        if (lm.K > 256) {
+            // Heavy-tailed sparse pattern delta tables (C24_DELTA K=3280, D7_DELTA K=560):
+            // Exact 24-step binary-search P95(|w|) init cures the 9-sigma outlier MSE trap (#714)!
+            float lo = 0.0f, hi = s;
+            const float target = ceilf(0.95f * (float)lm.K);
+            for (int it = 0; it < 24; ++it) {
+                float mid = 0.5f * (lo + hi);
+                float c_loc = 0.0f;
+                for (int k = lane; k < lm.K; k += 32) {
+                    if (fabsf(params[lm.w_off + r * lm.K + k]) <= mid) c_loc += 1.0f;
+                }
+                float c_tot = o29n_wave32_sum(c_loc);
+                if (c_tot >= target) hi = mid;
+                else                 lo = mid;
             }
-            num = o29n_wave32_sum(num);
-            den = fmaxf(o29n_wave32_sum(den), 1e-12f);
-            s   = fmaxf(num / den, 1e-7f);
+            s = fmaxf(hi, 1e-7f);
+        } else {
+            for (int it = 0; it < n_opt_steps; ++it) {
+                float inv_s = 1.0f / fmaxf(s, 1e-7f);
+                float num = 0.0f, den = 0.0f;
+                for (int k = lane; k < lm.K; k += 32) {
+                    float w = params[lm.w_off + r * lm.K + k];
+                    float q = c_o29n_nf4_lut[o29n_nf4_nearest(w * inv_s)];
+                    num = fmaf(w, q, num);
+                    den = fmaf(q, q, den);
+                }
+                num = o29n_wave32_sum(num);
+                den = fmaxf(o29n_wave32_sum(den), 1e-12f);
+                s   = fmaxf(num / den, 1e-7f);
+            }
         }
         if (lane == 0) params[lm.sc_off + r] = s;
     }
@@ -501,6 +521,7 @@ struct O29NOptimizerState {
                            ws.d_W, ws.d_EMA, ws.d_G, d_adam_m, d_adam_v, d_clip_info,
                            cur_lr, cfg.oth_wd,
                            cur_lr * cfg.pat_lr_mult, cfg.pat_wd,
+                           cur_lr * cfg.pat_lr_mult, cfg.pat_delta_wd,
                            cur_lr * cfg.f0_lr_mult,  cfg.f0_wd,
                            cur_lr * cfg.scale_lr_mult, 0.0f,
                            cfg.adam_beta1, cfg.adam_beta2, cfg.adam_eps,
@@ -535,6 +556,13 @@ inline void init_o29n_params_from_scratch(float* params, uint64_t seed = 777ULL)
     fill_norm(P_PAT_ROW2, 0.02f);
     fill_norm(P_PAT_D8,   0.02f);
     fill_norm(P_PAT_D7,   0.02f);
+#ifdef O29P_MODE
+    fill_norm(P_PAT_C24_DELTA, 1.0e-3f);
+    fill_norm(P_PAT_D7_DELTA,  1.0e-3f);
+    fill_const(P_PAT_C24_DELTA_SC, 0.04f);
+    fill_const(P_PAT_D7_DELTA_SC,  0.04f);
+    // P_PAT_FILM stays zero-initialized
+#endif
 
     fill_norm(P_STEM_W,     std::sqrt(2.0f / (float)C_IN));
     fill_norm(P_STEM_PAT_G, 0.10f);

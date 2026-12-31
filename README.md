@@ -4,21 +4,24 @@
 
 ![Aoi-64 vs Mars v4 256-Game Official Scorecard](assets/aoi64_v45_scorecard_pulsar.png)
 
-**Aoi-64 (`O29n_v26_hip`)** is a **100% native AMD RDNA4 C++/HIP** Othello engine & standalone trainer whose entire **`83,264`-parameter**, 6-block spatial+SE neural network and 5-family pattern tables fit inside **`63,888 B` (`62.391 KiB`, `B0..B4` `LSQ-NF4` + `B5` `INT8`)** of on-chip Compute Unit Local Data Share (CU-LDS; `64,912 B <= 65,331 B` including its on-chip synthesized `1,024 B` NF4 Pair-LUT) — **`2,205×` smaller** than Egaroucid 8.0.0's `137.6 MiB` evaluation weights (`96.8 MiB` NNUE) and **`600×` smaller** than Egaroucid 7.8.2's `36.47 MiB` `eval.egev2` table — with **0 VGPR spills, 0 SGPR spills, 0 scratch bytes across all 64 hot RDNA4 kernels, exact 8-way D4 equivariance, and 0 illegal moves**.
+**Aoi-64 (`O29n_v26_hip`)** is a **100% native AMD RDNA4 C++/HIP** Othello engine & standalone trainer whose entire **`83,264`-parameter**, 6-block spatial+SE neural network and 5-family pattern tables fit inside **`63,888 B` (`62.391 KiB`, `B0..B4` `LSQ-NF4` + `B5` `INT8`)** of on-chip Compute Unit Local Data Share (CU-LDS; `64,912 B <= 65,331 B` including its on-chip synthesized `1,024 B` NF4 Pair-LUT) — **`2,205×` smaller** than Egaroucid 8.0.0's `137.6 MiB` evaluation weights (`96.8 MiB` NNUE) and **`600×` smaller** than Egaroucid 7.8.2's `36.47 MiB` `eval.egev2` table — with **0 VGPR spills, 0 SGPR spills, 0 scratch bytes across all 70 hot RDNA4 kernels, exact 8-way D4 equivariance, and 0 illegal moves**.
 
 ### Headline Milestones (Strict `<= 1.00×` Equal Wall-Clock, `-nobook`, `0` Illegal Moves)
 
-- **Gate 63 — FOUR All-Time World Records with 100% Native C++/HIP `O29n_v26_hip` (`62.39 KiB`) + `v60` RDNA4 ASM / CPU-Opt Engine (`464` verified games, `0` illegal moves):**
-  - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`45.50%` (`34W - 23D - 43L`, `-31.4 Elo`, 95% Wilson CI `[36.09%, 55.25%]`, `-0.96 ± 0.38 d`)** at **`92.7%`** clock — new all-time `16T 8.0.0` record (`1.78M/s` opening MCTS, `25.1M/s` midgame, `33.75` PV depth)!
-  - **vs 16-Thread AVX-512 Egaroucid 7.8.2 L20 (`n=100`):** **`62.50%` (`51W - 23D - 26L`, `+88.7 Elo`, `[52.71%, 71.36%]`, `+0.72 ± 0.39 d`)** at **`94.0%`** clock — ties our `62.50%` `7.8.2` score record while setting new all-time win-count (`51W`) and disc-margin (`+0.72 d`) records!
-  - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 Pure Neural `0%-Solv` (`n=64`, zero endgame alpha-beta solver):** **`41.41%` (`18W - 17D - 29L`, `-60.3 Elo`, `[30.16%, 53.62%]`, `1.87M/s` midgame)** at **`90.8%`** clock — **`+7.03%`** over Gate 58D (`34.38%`)!
-  - **Combined `364`-Game Grand Total (`63-1/2/4/5`):** **`49.59%` (`136W - 89D - 139L`, `-2.8 Elo`, `-1.30 ± 0.26 d`)** and **`300`-Game Standard Combined (`63-1/2/4`):** **`51.33%` (`118W - 72D - 110L`, `+9.2 Elo`, `-0.34 ± 0.22 d`)** — new all-time combined records!
-- **vs 4-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`, Gate 60B):** **`50.00%` (`36W - 28D - 36L`, `+0.0 Elo`, `[40.38%, 59.62%]`, `-0.46 ± 0.35 d`)** at **`94.3%`** clock with `O29n_v21` (`500`-game pooled `4T 8.0.0 d24`: **`48.30%`, `-0.70 d`**)!
-- **100% Standalone Native C++/HIP Trainer (`src/v9/train_v29_hip/`, ZERO PyTorch / ZERO CUDA):** Trained `O29n_v26_hip` in **`8.36 min` at `19%` VRAM** (`-8.3%` faster than PyTorch!) with **`117/117` FP32 gradient parity (`1.45e-6` global rel-L2)** and FP32-residual `BF16-WMMA` kernels (`43/43` kernels, `0` spills, `0` scratch).
-- **RDNA4 `gfx1201` Track B L0-I$ ASM + `v60` CPU MCTS Optimization (+ Experimental `K=3` Ring-Buffer Flag):**
-  - **Track B (`eval_lds_v29.hip`)**: Hardware `bank_mask` DPP combiners + compact `21.8 KiB <= 32 KiB` L0-I$-resident spatial loop + vectorized `ds_load_b64`/`fdot2`/`f16x2` -> **`B=256` kernel `111.1 -> 88.1 us` (`1.26×–1.28×` faster!)**, `255/256` GPU parity, `0` spills.
-  - **`v60` CPU MCTS (`mcts_turbo_v9.hpp`)**: Single-pass algebraic `dyn_fpu` factoring, parallel `MERGE_AND_PREF` overlap, L1 per-bucket `ply2_anc` coalescing + exact `mm_dirty` skip, zero-RMW per-thread `done_epoch_` barrier -> **`T_fin -22%..-31%` (`10.6–12.0 us` live), `+11.3%` live opening `knps`**.
-  - **Promoted Pipeline Default (`OTHELLO_TB_PIPE_SLOTS=2`)**: Double-buffered `K=2` stays the promoted default for optimal tactical VL freshness (`45.50%` vs `16T 8.0.0 L20`, `62.50%` vs `16T 7.8.2 L20`); an experimental `K=3/4` ring-buffer flag (`OTHELLO_TB_PIPE_SLOTS=3 OTHELLO_TB_ZC_IN=1`) is also included for throughput experiments (`+36.55%` raw 8T GPU `knps`, `2,533 -> 3,459 k/s`, though Gate 64 showed `K=2` outperforms `K=3 @ B=176` in equal-clock match play due to lower in-flight VL staleness).
+- **Gate 67 — FIVE All-Time World Records with 100% Native C++/HIP `O29n_v26_hip` (`62.39 KiB`) + `v65/v66` Engine (`K=3 B=120 ZC_IN=1 PREF_CHAIN=1 P1+P3+TT_SOFT CLK=11`, `364` verified games, `0` illegal moves):**
+  - **vs 4-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`50.50%` (`39W - 23D - 38L`, `+3.5 Elo`, 95% Wilson CI `[40.87%, 60.10%]`, `-1.02 ± 0.46 d`)** at **`96.1%`** clock — **FIRST-EVER `> 50.0%` WINNING SCORE vs `Egaroucid 8.0.0 L20`** (`1.73M/s` open, `22.3M/s` mid, `47.0%` CacheHit, `8.9 us` `T_fin`)!
+  - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 (`n=100`):** **`46.00%` (`36W - 20D - 44L`, `-27.9 Elo`, `[36.56%, 55.74%]`, `-1.78 ± 0.53 d`)** at **`93.0%`** clock — **new all-time `16T 8.0.0` Score% & `36W` record** (`47.3%` CacheHit record, `89%` MPC24, `9.4 us` `T_fin`)!
+  - **vs 16-Thread AVX-512 Egaroucid 7.8.2 L20 (`n=100`):** **`64.50%` (`50W - 29D - 21L`, `+103.7 Elo`, `[54.74%, 73.18%]`, `+0.96 ± 0.36 d`)** at **`90.4%`** clock — **shatters `7.8.2` record by `+2.0% / +15.0 Elo / +0.24 d` (`+103.7 Elo`!)**!
+  - **Combined `300`-Game Standard Score (`67-2/3/4`):** **`53.67%` (`125W - 72D - 103L`, `+25.5 Elo`, `[48.01%, 59.23%]`, `-0.61 ± 0.26 d`)** — **new all-time `300g` record (`+2.34% / +16.3 Elo` vs Gate 63)**!
+  - **Grand Total `364`-Game All-Tier Score (`+67-5` `0%-Solv`):** **`50.69%` (`143W - 83D - 138L`, `+4.8 Elo`, `[45.57%, 55.79%]`)** — **FIRST-EVER `> 50.0%` GRAND TOTAL ACROSS ALL 4 TIERS**!
+- **Pure Neural `0%-Solv` Record (`n=64`, zero endgame alpha-beta solver, Gate 63 `K=2 B=176`):** **`41.41%` (`18W - 17D - 29L`, `-60.3 Elo`, `[30.16%, 53.62%]`, `1.87M/s` midgame)** at **`90.8%`** clock vs `16T Egaroucid 8.0.0 L20` (`+7.03%` over Gate 58D; tied by `O29P+` at `19W / -5.78 d`).
+- **100% Standalone Native C++/HIP Trainer (`src/v9/train_v29_hip/`, ZERO PyTorch / ZERO CUDA):** Trained `O29n_v26_hip` in **`8.36 min` at `19%` VRAM** (`-8.3%` faster than PyTorch!) with **`117/117` FP32 gradient parity (`1.45e-6` global rel-L2)** (`122/122` in `-DO29P_MODE=1`) and FP32-residual `BF16-WMMA` kernels (`43/43` kernels, `0` spills, `0` scratch), plus `--stop-at-preqat`, 17-shard Soft-Q default, single-round FP32 `d_du`, `P95` NF4 delta init, and `--pat-delta-wd`.
+- **RDNA4 `gfx1201` Track B L0-I$ ASM + `v63–v66` Engine Stack (`PREF_CHAIN=1`, `K=3` VL-Matched Ring Buffer, `P1+P3+TT_SOFT+CLK=11`, `O29P+` `arch=21`):**
+  - **Track B (`eval_lds_v29.hip`)**: Hardware `bank_mask` DPP combiners + compact `21.8 KiB <= 32 KiB` L0-I$-resident spatial loop + vectorized `ds_load_b64`/`fdot2`/`f16x2` -> **`B=256` kernel `111.1 -> 88.1 us` (`1.26×–1.28×` faster!)**, `255/256` GPU parity, `0` spills across all `70/70` V9 kernels.
+  - **`v65` Zero-VL Cache-Hit Lookahead Prefetch (`OTHELLO_TB_PREF_CHAIN=1`)**: On every expanding cache hit, prefetches its top-2 highest-prior uncached children (`ce->prob_q[]` L1-hot) + prior-sorted siblings/uncles with `est_real = target_B/2` quota & round-robin cross-thread merge -> fills free `0 us` GPU slots up to `PF_B=256`, jumping live `CacheHit` to **`47.0–47.3%` (all-time record)** and lifting `16T 8.0.0` by **`+2.5%` (`43.5% -> 46.0%`)** at zero extra VL.
+  - **VL-Matched `K=3` Ring Buffer & `K=2` Fast Path (`mcts_turbo_v9.hpp`)**: `pipe_slots=2` remains the safe code default (with dedicated branch-free `v63` double-buffer fast path — best for `T=16 7.8.2` & `0%-Solv`), while `OTHELLO_TB_PIPE_SLOTS=3 OTHELLO_TB_ZC_IN=1 --batch 120` matches total in-flight VL (`3×120 ≈ 2×176`) and powers Gate 67's `50.50%` `4T` & `46.00%` `16T` records.
+  - **Endgame MPC & Clock (`endgame_v9.hpp`, `mcts_turbo_v9.hpp`)**: Anytime `emp=23` (`OTHELLO_MPC_ANYTIME23=1`), soft TT seeding (`OTHELLO_TB_TT_SOFT_SEED=1`), `OTHELLO_TB_MPC_CAP24_FRAC=0`, and `OTHELLO_TB_V17_CLOCK=11` push `MPC24` completion to **`89–94%`**.
+  - **Experimental `O29P+` (`arch=21`, `magic="O29P"`, `64,288 B + 1,024 B LUT = 65,312 B <= 65,331 B`)**: Supported in `model_spec_v29.hpp`, `eval_lds_v29.hip` (`vg=228/232, 0 spills, B=256 val=84.3 / pol=89.7 us`), `engine_aoi64_v9.cpp`, `verify_v29_parity.hip`, and `train_v29_hip/` (`-DO29P_MODE=1`): adds 2-phase `Base(INT8) + (t-0.5)*Delta(LSQ-NF4)` pattern LUTs + `PAT-FiLM` + `LeanSc++` (`n_sc=1,029`, `Q8_ROW` `se_w1`/`val_w2`, `Q8_1D` `pol_w1`). `O29n_v26_hip` (`arch=20`, `63,888 B`) remains our #1 match champion.
 
 ---
 
@@ -26,20 +29,22 @@
 
 All matches run without opening books (`-nobook`), using `bench/openings_paired.txt` (color-swapped paired openings independently audited for zero both-color D4 overlap against all training corpora), strict `<= 1.00×` equal wall-clock, and matched CPU thread caps.
 
-### 1. Gate 63 Champion `O29n_v26_hip` (100% Native C++/HIP, `62.39 KiB`) & `O29n_v21` vs Egaroucid 8.0.0 & 7.8.2 L20
+### 1. Gate 67 Five-World-Record Champion `O29n_v26_hip` (`62.39 KiB`, Native C++/HIP) & Gate 63 / 60B Controls vs Egaroucid 8.0.0 & 7.8.2 L20
 
-| Opponent & Control | Model (Payload / Trainer) | Games | W - D - L | Score% (95% Wilson CI) | Elo Diff | Avg Disc Margin | Mean Game Time (Ours vs. Opp) | Realized Clock | Archive |
+| Opponent & Control | Model / Engine Stack | Games | W - D - L | Score% (95% Wilson CI) | Elo Diff | Avg Disc Margin | Mean Game Time (Ours vs. Opp) | Realized Clock | Archive |
 |---|---|---:|---:|---|---:|---:|---|---:|---|
-| **Egaroucid 8.0.0 L20 (`-t 16`)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **100** | **34 - 23 - 43** | **45.50% [36.09%, 55.25%]** | **-31.4** | **-0.96 ± 0.38 d** | 724.1 vs 781.0 ms | **92.7%** | [`v63_1`](results/v63_1_o29n_v26hip_v60_800_t16_n100.json) |
-| **Egaroucid 8.0.0 L20 (`-t 4`)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **100** | **33 - 26 - 41** | **46.00% [36.56%, 55.74%]** | **-27.9** | **-0.78 ± 0.36 d** | 1265.2 vs 1331.3 ms | **95.0%** | [`v63_2`](results/v63_2_o29n_v26hip_v60_800_t4_n100.json) |
-| **Egaroucid 7.8.2 L20 (`-t 16`)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **100** | **51 - 23 - 26** | **62.50% [52.71%, 71.36%]** | **+88.7** | **+0.72 ± 0.39 d** | 1258.8 vs 1339.0 ms | **94.0%** | [`v63_4`](results/v63_4_v26hip_v60_782_t16_n100.json) |
-| **Egaroucid 8.0.0 L20 (`-t 16`, `0%-Solv`)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **64** | **18 - 17 - 29** | **41.41% [30.16%, 53.62%]** | **-60.3** | **-5.81 ± 1.18 d** | 735.9 vs 810.6 ms | **90.8%** | [`v63_5`](results/v63_5_v26hip_v60_800_nosolv_n64.json) |
+| **Egaroucid 8.0.0 L20 (`-t 4`, Gate 67)** | **`O29n_v26_hip` (`v65 K=3 B=120 PC=1 CLK=11`)** | **100** | **39 - 23 - 38** | **50.50% [40.87%, 60.10%]** | **+3.5** | **-1.02 ± 0.46 d** | 1302.2 vs 1355.2 ms | **96.1%** | [`v67_3`](results/v67_3_o29n_v26hip_v65_pc1_k3b120_800_t4_n100.json) |
+| **Egaroucid 8.0.0 L20 (`-t 16`, Gate 67)** | **`O29n_v26_hip` (`v65 K=3 B=120 PC=1 CLK=11`)** | **100** | **36 - 20 - 44** | **46.00% [36.56%, 55.74%]** | **-27.9** | **-1.78 ± 0.53 d** | 750.1 vs 806.7 ms | **93.0%** | [`v67_2`](results/v67_2_o29n_v26hip_v65_pc1_k3b120_800_t16_n100.json) |
+| **Egaroucid 7.8.2 L20 (`-t 16`, Gate 67)** | **`O29n_v26_hip` (`v65 K=2 B=176 PC=1 d28`)** | **100** | **50 - 29 - 21** | **64.50% [54.74%, 73.18%]** | **+103.7** | **+0.96 ± 0.36 d** | 1153.7 vs 1276.7 ms | **90.4%** | [`v67_4`](results/v67_4_o29n_v26hip_v65_782_t16_n100.json) |
+| **Combined `300g` (`67-2/3/4`, Gate 67)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **300** | **125 - 72 - 103** | **53.67% [48.01%, 59.23%]** | **+25.5** | **-0.61 ± 0.26 d** | — | **93.2%** | `v67_{2,3,4}` |
+| **Grand Total `364g` (`+67-5`, Gate 67)** | **`O29n_v26_hip` (`62.39 KiB`, Native HIP)** | **364** | **143 - 83 - 138** | **50.69% [45.57%, 55.79%]** | **+4.8** | **-1.74 ± 0.30 d** | — | **92.3%** | `v67_{2..5}` |
+| **Egaroucid 8.0.0 L20 (`-t 16`, `0%-Solv`, G63)** | **`O29n_v26_hip` (`v60 K=2 B=176`, Native HIP)** | **64** | **18 - 17 - 29** | **41.41% [30.16%, 53.62%]** | **-60.3** | **-5.81 ± 1.18 d** | 735.9 vs 810.6 ms | **90.8%** | [`v63_5`](results/v63_5_v26hip_v60_800_nosolv_n64.json) |
+| **Egaroucid 8.0.0 L20 (`-t 16`, Gate 63)** | **`O29n_v26_hip` (`v60 K=2 B=176`, Native HIP)** | **100** | **34 - 23 - 43** | **45.50% [36.09%, 55.25%]** | **-31.4** | **-0.96 ± 0.38 d** | 724.1 vs 781.0 ms | **92.7%** | [`v63_1`](results/v63_1_o29n_v26hip_v60_800_t16_n100.json) |
+| **Egaroucid 7.8.2 L20 (`-t 16`, Gate 63)** | **`O29n_v26_hip` (`v60 K=2 B=176`, Native HIP)** | **100** | **51 - 23 - 26** | **62.50% [52.71%, 71.36%]** | **+88.7** | **+0.72 ± 0.39 d** | 1258.8 vs 1339.0 ms | **94.0%** | [`v63_4`](results/v63_4_v26hip_v60_782_t16_n100.json) |
 | **Egaroucid 8.0.0 L20 (`-t 4`, Gate 60B)** | **`O29n_v21` (`62.39 KiB`, PyTorch)** | **100** | **36 - 28 - 36** | **50.00% [40.38%, 59.62%]** | **+0.0** | **-0.46 ± 0.35 d** | 1260.1 vs 1336.5 ms | **94.3%** | [`v60b1`](results/v60b1_o29n_v21_d24_clk9_800_t4_n100.json) |
-| **Egaroucid 8.0.0 L20 (`-t 16`, Gate 60B)** | **`O29n_v21` (`62.39 KiB`, PyTorch)** | **100** | **35 - 20 - 45** | **45.00% [35.61%, 54.76%]** | **-34.9** | **-1.20 ± 0.41 d** | 704.6 vs 759.0 ms | **92.8%** | [`v60b3`](results/v60b3_o29n_v21_d24_clk9_800_t16_n100.json) |
-| **Egaroucid 8.0.0 L20 (`-t 16`, Gate 59B)** | **`O29n_v21` (`62.39 KiB`, PyTorch)** | **100** | **27 - 33 - 40** | **43.50% [34.20%, 53.28%]** | **-45.4** | **-0.94 ± 0.34 d** | 659.1 vs 738.3 ms | **89.3%** | [`v59b3`](results/v59b3_o29n_v21_v56fast_d24_800_t16_n100.json) |
 | **Egaroucid 7.8.2 L20 (`-t 16`, Gate 51D)** | **`O29b_q4` (`57.89 KiB`, PyTorch)** | **100** | **48 - 29 - 23** | **62.50% [52.71%, 71.36%]** | **+88.7** | **+0.54 ± 0.38 d** | 1167.3 vs 1315.6 ms | **88.7%** | [`v51d`](results/v51d_o29b_q4_782_t16_n100.json) |
 
-Additional archived runs: Gate 63 PyTorch `O29n_v25b` control ([`v63_3`](results/v63_3_o29n_v25b_v60_800_t16_n100.json): `39.50%, -1.74 d`, proving `O29n_v26_hip` `+6.0% / +0.78 d` ahead on identical `v60` engine) and Gate 58 baselines ([`v58a`](results/v58a_o29n_v21_800_t4_n100.json), [`v58b`](results/v58b_o29n_v21_800_t16_n100.json), [`v58c`](results/v58c_o29n_v21_782_t16_n100.json), [`v58d`](results/v58d_o29n_v21_800_nosolv_n64.json)).
+Additional archived runs: Gate 67 `0%-Solv K=3` check ([`v67_5`](results/v67_5_o29n_v26hip_v65_800_nosolv_n64.json): `36.72%`, confirming `K=2 B=176` stays best for `0%-Solv`), Gate 63 `4T` ([`v63_2`](results/v63_2_o29n_v26hip_v60_800_t4_n100.json)) & PyTorch `O29n_v25b` control ([`v63_3`](results/v63_3_o29n_v25b_v60_800_t16_n100.json): `39.50%, -1.74 d`), Gate 60B/59B ([`v60b3`](results/v60b3_o29n_v21_d24_clk9_800_t16_n100.json), [`v59b3`](results/v59b3_o29n_v21_v56fast_d24_800_t16_n100.json)), and Gate 58 baselines ([`v58a`](results/v58a_o29n_v21_800_t4_n100.json), [`v58b`](results/v58b_o29n_v21_800_t16_n100.json), [`v58c`](results/v58c_o29n_v21_782_t16_n100.json), [`v58d`](results/v58d_o29n_v21_800_nosolv_n64.json)).
 
 ### 2. Official 256-Game `OX25n_soup` Qualification vs Egaroucid 7.8.2 L20 & `evaccorp/MarsMV4`
 
@@ -125,9 +130,9 @@ OMP_NUM_THREADS=1 ./bin/engine_aoi64_v9 \
     --val /path/to/val_d18.bin
 ```
 
-### 3. Reproduce Gate 63 Champion (`O29n_v26_hip`: `45.50% / -0.96 d` vs `16T 8.0.0 L20`, `62.50% / +0.72 d` vs `16T 7.8.2 L20`)
+### 3. Reproduce Gate 67 Five-World-Record Champion (`O29n_v26_hip`: `50.50%` vs `4T 8.0.0`, `46.00%` vs `16T 8.0.0`, `64.50%` vs `16T 7.8.2`)
 
-Uses the promoted `OTHELLO_TB_PIPE_SLOTS=2` default (set `--gpu-env OTHELLO_TB_PIPE_SLOTS=3 --gpu-env OTHELLO_TB_ZC_IN=1` only for experimental throughput testing):
+Note: `pipe_slots=2` is the safe code default; Gate 67 enables the VL-matched `K=3` ring buffer (`--batch 120`, `OTHELLO_TB_PIPE_SLOTS=3`, `OTHELLO_TB_ZC_IN=1`, `OTHELLO_TB_PREF_CHAIN=1`, `OTHELLO_MPC_ANYTIME23=1`, `OTHELLO_TB_TT_SOFT_SEED=1`, `OTHELLO_TB_MPC_CAP24_FRAC=0`, `OTHELLO_TB_V17_CLOCK=11`) for `8.0.0` solver-enabled play (pass `--eg-threads 4` for the `50.50%` `+3.5 Elo` 4T match; use `--batch 176 OTHELLO_TB_PIPE_SLOTS=2 OTHELLO_TB_ZC_IN=0` for `16T 7.8.2` & `0%-Solv`):
 
 ```bash
 export EGAROUCID_BIN=/path/to/Egaroucid_8.0.0/bin/Egaroucid_for_Console.out
@@ -138,12 +143,14 @@ python3 bench/match_arena_v5.py \
   --gpu-bin src/v9/run_aoi64_v17.sh \
   --model weights/v29n_c48_pw96_6b_se6_b5q8_lsqnf4_v42_hip_v26.bin \
   --openings bench/openings_paired.txt \
-  --scheme B --batch 176 --solver-depth 21 --safety-factor 0.99 \
+  --scheme B --batch 120 --solver-depth 21 --safety-factor 0.99 \
   --gpu-env AOI64_BIN=./bin/engine_aoi64_v9 \
   --gpu-env OTHELLO_TB_THREADS=8 \
   --gpu-env OTHELLO_TB_SPIN_WAIT=1 \
   --gpu-env OTHELLO_TB_ZEROCOPY=0 \
-  --gpu-env OTHELLO_TB_PIPE_SLOTS=2 \
+  --gpu-env OTHELLO_TB_PIPE_SLOTS=3 \
+  --gpu-env OTHELLO_TB_ZC_IN=1 \
+  --gpu-env OTHELLO_TB_PREF_CHAIN=1 \
   --gpu-env OTHELLO_TB_WDL_BACKUP=0 \
   --gpu-env OTHELLO_TB_DUAL_TREE=0 \
   --gpu-env OTHELLO_TB_PREFETCH_B=256 \
@@ -155,8 +162,11 @@ python3 bench/match_arena_v5.py \
   --gpu-env OTHELLO_TB_NH_SEED=0 \
   --gpu-env OTHELLO_TB_NH_SEED_GPU=1 \
   --gpu-env OTHELLO_TB_MPC_ANYTIME24=1 \
+  --gpu-env OTHELLO_MPC_ANYTIME23=1 \
   --gpu-env OTHELLO_TB_MPC_CAP_FRAC=0.55 \
+  --gpu-env OTHELLO_TB_MPC_CAP24_FRAC=0 \
   --gpu-env OTHELLO_TB_V9_TERM=0 \
+  --gpu-env OTHELLO_TB_VL=1.00 \
   --gpu-env OTHELLO_TB_CPUCT=1.50 \
   --gpu-env OTHELLO_TB_DYN_FPU=0.18 \
   --gpu-env OTHELLO_TB_POLTEMP=1.40 \
@@ -174,7 +184,7 @@ python3 bench/match_arena_v5.py \
   --gpu-env OTHELLO_TB_DAG_BITS=19 \
   --gpu-env OTHELLO_TB_CACHE_BITS=19 \
   --gpu-env OTHELLO_TB_DYN_CLOCK=1 \
-  --gpu-env OTHELLO_TB_V17_CLOCK=9 \
+  --gpu-env OTHELLO_TB_V17_CLOCK=11 \
   --gpu-env OTHELLO_TB_MID_BOOST=1.28 \
   --gpu-env OTHELLO_TB_MPC_DEPTH=24 \
   --gpu-env OTHELLO_TB_MPC_LVL=2 \
@@ -183,10 +193,11 @@ python3 bench/match_arena_v5.py \
   --gpu-env OTHELLO_TB_HETERO_HI=0 \
   --gpu-env OTHELLO_TB_HETERO_TT_FB=1 \
   --gpu-env OTHELLO_TB_TT_SEED_MCTS=8 \
+  --gpu-env OTHELLO_TB_TT_SOFT_SEED=1 \
   --gpu-env OTHELLO_TB_OLS5_LO=-2.64151,-1.89639,-1.12804,4.60685,-3.69489,0.15918,0.73479,0.63781,-0.80401,0.91343,1.82001,-1.15285 \
   --gpu-env OTHELLO_TB_OLS5_HI=-6.11620,-6.03263,-2.46169,2.30846,-3.41443,-0.08349,1.02793,1.31569,-0.92394,0.02611,1.80062,-3.10864 \
-  --tag repro_o29n_v26hip_800_t16_n100 \
-  --out results/repro_o29n_v26hip_800_t16_n100.json
+  --tag repro_o29n_v26hip_g67_800_t16_n100 \
+  --out results/repro_o29n_v26hip_g67_800_t16_n100.json
 ```
 
 ### 4. Reproduce Official 256-Game `OX25n_soup` Match vs `16T Egaroucid 7.8.2 L20`
@@ -235,32 +246,36 @@ aoi-64/
 │   ├── egaroucid_782_16t_clocks.json           # Egaroucid 7.8.2 16T clock calibration
 │   └── egaroucid_782_4t_clocks.json            # Egaroucid 7.8.2 4T clock calibration
 ├── results/
-│   ├── v63_1_o29n_v26hip_v60_800_t16_n100.json        # Gate 63: 45.50% (-0.96 d) vs 16T 8.0.0 L20 (RECORD)
-│   ├── v63_2_o29n_v26hip_v60_800_t4_n100.json         # Gate 63: 46.00% (-0.78 d) vs 4T 8.0.0 L20
-│   ├── v63_3_o29n_v25b_v60_800_t16_n100.json          # Gate 63: O29n_v25b PyTorch control vs 16T 8.0.0
-│   ├── v63_4_v26hip_v60_782_t16_n100.json             # Gate 63: 62.50% (+0.72 d, 51W) vs 16T 7.8.2 (RECORD)
-│   ├── v63_5_v26hip_v60_800_nosolv_n64.json           # Gate 63: 41.41% (1.87M/s) 0%-Solv vs 16T 8.0.0 (RECORD)
-│   ├── v60b1_o29n_v21_d24_clk9_800_t4_n100.json       # Gate 60B: 50.00% (-0.46 d) vs 4T 8.0.0 L20
-│   ├── v60b3_o29n_v21_d24_clk9_800_t16_n100.json      # Gate 60B: 45.00% (-1.20 d) vs 16T 8.0.0 L20
-│   ├── v59b3_o29n_v21_v56fast_d24_800_t16_n100.json   # Gate 59B: 43.50% (-0.94 d) vs 16T 8.0.0 L20
-│   ├── v58{a,b,c,d}_o29n_v21_*.json                   # Gate 58 baselines
-│   ├── v51d_o29b_q4_782_t16_n100.json                 # Gate 51D: O29b_q4 62.50% (+88.7 Elo) vs 16T 7.8.2
-│   └── v45_ox25n_soup_vs_eg782_l20_*.json             # Official 256g + 100g OX25n_soup vs 7.8.2
+│   ├── v67_2_o29n_v26hip_v65_pc1_k3b120_800_t16_n100.json # Gate 67: 46.00% (36W) vs 16T 8.0.0 L20 (RECORD)
+│   ├── v67_3_o29n_v26hip_v65_pc1_k3b120_800_t4_n100.json  # Gate 67: 50.50% (+3.5 Elo) vs 4T 8.0.0 L20 (FIRST WIN!)
+│   ├── v67_4_o29n_v26hip_v65_782_t16_n100.json            # Gate 67: 64.50% (+103.7 Elo, +0.96 d) vs 16T 7.8.2 (RECORD)
+│   ├── v67_5_o29n_v26hip_v65_800_nosolv_n64.json          # Gate 67: K=3 0%-Solv check vs 16T 8.0.0
+│   ├── v63_1_o29n_v26hip_v60_800_t16_n100.json            # Gate 63: 45.50% (-0.96 d) vs 16T 8.0.0 L20
+│   ├── v63_2_o29n_v26hip_v60_800_t4_n100.json             # Gate 63: 46.00% (-0.78 d) vs 4T 8.0.0 L20
+│   ├── v63_3_o29n_v25b_v60_800_t16_n100.json              # Gate 63: O29n_v25b PyTorch control vs 16T 8.0.0
+│   ├── v63_4_v26hip_v60_782_t16_n100.json                 # Gate 63: 62.50% (+0.72 d, 51W) vs 16T 7.8.2
+│   ├── v63_5_v26hip_v60_800_nosolv_n64.json               # Gate 63: 41.41% (1.87M/s) 0%-Solv vs 16T 8.0.0 (RECORD)
+│   ├── v60b1_o29n_v21_d24_clk9_800_t4_n100.json           # Gate 60B: 50.00% (-0.46 d) vs 4T 8.0.0 L20
+│   ├── v60b3_o29n_v21_d24_clk9_800_t16_n100.json          # Gate 60B: 45.00% (-1.20 d) vs 16T 8.0.0 L20
+│   ├── v59b3_o29n_v21_v56fast_d24_800_t16_n100.json       # Gate 59B: 43.50% (-0.94 d) vs 16T 8.0.0 L20
+│   ├── v58{a,b,c,d}_o29n_v21_*.json                       # Gate 58 baselines
+│   ├── v51d_o29b_q4_782_t16_n100.json                     # Gate 51D: O29b_q4 62.50% (+88.7 Elo) vs 16T 7.8.2
+│   └── v45_ox25n_soup_vs_eg782_l20_*.json                 # Official 256g + 100g OX25n_soup vs 7.8.2
 ├── src/
 │   └── v9/
-│       ├── engine_aoi64_v9.cpp                 # Main RDNA4 HIP/LDS + MCTS + K=2..4 ring-buffer + AVX-512 engine
-│       ├── eval_lds_v29.hip                    # Track B gfx1201 L0-I$ ASM O29N/O29C/O29B kernels (88.1 us, 0 spills)
-│       ├── model_spec_v29.hpp                  # Exact 63,888 B O29N/O29C & 59,280 B O29B layouts + CPU ref
-│       ├── mcts_turbo_v9.hpp                   # v60 CPU-opt + K=2 default (opt-in K=3/4) + MPC24 anytime/TT-seed
-│       ├── endgame_v9.hpp                      # 16T AVX-512/BMI2 YBWC exact+MPC endgame solver
-│       ├── train_v29_hip/                      # Standalone Native C++/HIP O29N trainer (ZERO PyTorch/CUDA!)
-│       │   ├── train_o29n_hip.cpp              # Training CLI + 2-stage QAT + .bin exporter
+│       ├── engine_aoi64_v9.cpp                 # Main RDNA4 HIP/LDS + MCTS + K=2..4 ring-buffer + O29N/O29P+ + AVX-512 engine
+│       ├── eval_lds_v29.hip                    # Track B gfx1201 L0-I$ ASM O29N/O29P+/O29C/O29B kernels (88.1 us, 0 spills)
+│       ├── model_spec_v29.hpp                  # Exact 63,888 B O29N, 64,288 B O29P+, & 59,280 B O29B layouts + CPU ref
+│       ├── mcts_turbo_v9.hpp                   # v63 K=2 fast path + v65 PREF_CHAIN + K=3 ring buffer + MPC23/24 anytime/TT-soft
+│       ├── endgame_v9.hpp                      # 16T AVX-512/BMI2 YBWC exact+MPC endgame solver (anytime23, soft TT seed)
+│       ├── train_v29_hip/                      # Standalone Native C++/HIP O29N/O29P+ trainer (ZERO PyTorch/CUDA!)
+│       │   ├── train_o29n_hip.cpp              # Training CLI + 2-stage QAT + --stop-at-preqat + -DO29P_MODE=1 + .bin exporter
 │       │   ├── o29n_train_kernels.hip          # 43 RDNA4 FP32-residual BF16-WMMA fwd/bwd kernels (0 spills)
-│       │   ├── o29n_optim_hip.hip              # MP-2S + AdamW (separate scale_adam_t) + EMA
-│       │   ├── o29n_train_data.hpp             # Lock-free async D4/SWAR prefetcher + shard loader
-│       │   ├── o29n_export_eval.hpp            # Bit-exact O29N LSQ-NF4/INT8 exporter + GPU/CPU val ruler
-│       │   ├── o29n_train_common.hpp           # Shared specs, NF4 codebook, golden format
-│       │   └── verify_grad_parity.py           # Optional 117-tensor PyTorch gradient parity harness
+│       │   ├── o29n_optim_hip.hip              # MP-2S + AdamW (separate scale_adam_t & pat-delta-wd) + P95 NF4 init + EMA
+│       │   ├── o29n_train_data.hpp             # Lock-free async D4/SWAR prefetcher + 17-shard Soft-Q loader
+│       │   ├── o29n_export_eval.hpp            # Bit-exact O29N/O29P+ LSQ-NF4/INT8 exporter + GPU/CPU val ruler
+│       │   ├── o29n_train_common.hpp           # Shared O29N/O29P+ specs, NF4 codebook, golden format
+│       │   └── verify_grad_parity.py           # Optional 117/122-tensor PyTorch gradient parity harness
 │       ├── eval_lds_v28.hip / model_spec_v28.hpp # O28C/O28A double-capacity INT8 kernels & spec
 │       ├── eval_lds_v25.hip / model_spec_v25.hpp # OX25 65,104 B Q1.15 kernel & spec
 │       ├── swar_feats_v25.hpp                  # Zero-byte Layer-0 SWAR 1-ply tactical/parity features

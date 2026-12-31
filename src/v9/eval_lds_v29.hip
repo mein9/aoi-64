@@ -420,7 +420,7 @@ __device__ __forceinline__ void add_diag_axial_dpp_f16x2(
     }
 }
 
-template <bool COMPILE_POLICY, bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <bool COMPILE_POLICY, bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 __device__ __forceinline__ void eval_one_board_v29(
     const uint8_t* __restrict__ smem,
     uint64_t P,
@@ -431,7 +431,7 @@ __device__ __forceinline__ void eval_one_board_v29(
     float* __restrict__ out_pol,
     const uint32_t* __restrict__ sm_nf4_lut = nullptr
 ) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     constexpr int C  = L::C;   // 48
     constexpr int CK = L::CK;  // 3
 
@@ -502,13 +502,51 @@ __device__ __forceinline__ void eval_one_board_v29(
     float phase  = (float)empties * (1.0f / 60.0f);
     float phase2 = phase * phase;
 
-    // 2. Single-Wave 22-Instance 1-Phase 5-Family Pattern Eval
-    float pv_lane = (lane < 22)
-        ? eval_pattern_p5_v28<1,
-                              L::OFF_PAT_C24, L::OFF_PAT_EDGE, L::OFF_PAT_ROW2, L::OFF_PAT_D8, L::OFF_PAT_D7,
-                              L::SC_PAT_C24,  L::SC_PAT_EDGE,  L::SC_PAT_ROW2,  L::SC_PAT_D8,  L::SC_PAT_D7>(
-              wb, sc_u16, P, O, empties, lane)
-        : 0.0f;
+    // 2. Single-Wave 22-Instance 1-Phase 5-Family Pattern Eval (+ O29P Base-INT8 + (t-0.5)*Delta(NF4) + PAT Phase-FiLM!)
+    float pv_lane = 0.0f;
+    if (lane < 22) {
+        if constexpr (!USE_P2) {
+            pv_lane = eval_pattern_p5_v28<1,
+                                          L::OFF_PAT_C24, L::OFF_PAT_EDGE, L::OFF_PAT_ROW2, L::OFF_PAT_D8, L::OFF_PAT_D7,
+                                          L::SC_PAT_C24,  L::SC_PAT_EDGE,  L::SC_PAT_ROW2,  L::SC_PAT_D8,  L::SC_PAT_D7>(
+                          wb, sc_u16, P, O, empties, lane);
+        } else {
+            uint32_t pk = 0u;
+            int len = (lane >= 18) ? 7 : 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i < len) {
+                    int sq = (int)P5_SQS[lane][i];
+                    uint32_t tr = ((P >> sq) & 1ULL) ? 1u : (((O >> sq) & 1ULL) ? 2u : 0u);
+                    pk |= (tr << (i * 2));
+                }
+            }
+            int fam = (lane < 8) ? 0 : ((lane < 12) ? 1 : ((lane < 16) ? 2 : ((lane < 18) ? 3 : 4)));
+            CanonPat cp = (fam == 0) ? canon_nosym_swap_8_packed(pk)
+                        : ((fam < 4) ? canon_pal_swap_8_packed(pk) : canon_pal_swap_7_packed(pk));
+            if (cp.sign != 0) {
+                int base_off = (fam == 0) ? L::OFF_PAT_C24 : ((fam == 1) ? L::OFF_PAT_EDGE : ((fam == 2) ? L::OFF_PAT_ROW2 : ((fam == 3) ? L::OFF_PAT_D8 : L::OFF_PAT_D7)));
+                int sc_base  = (fam == 0) ? L::SC_PAT_C24  : ((fam == 1) ? L::SC_PAT_EDGE  : ((fam == 2) ? L::SC_PAT_ROW2  : ((fam == 3) ? L::SC_PAT_D8  : L::SC_PAT_D7)));
+                float sgn = (float)cp.sign;
+                float v = (float)wb[base_off + cp.idx] * v28_sc(sc_u16, sc_base) * sgn;
+                if (fam == 0 || fam == 4) {
+                    float dt_ph = fminf(1.0f, fmaxf(0.0f, ((float)empties - 14.0f) * (1.0f / 34.0f))) - 0.5f;
+                    int d_off = (fam == 0) ? L::OFF_PAT_C24_DELTA : L::OFF_PAT_D7_DELTA;
+                    int d_sc  = (fam == 0) ? L::SC_PAT_C24_DELTA  : L::SC_PAT_D7_DELTA;
+                    uint8_t db = ub[d_off + (cp.idx >> 1)];
+                    uint32_t pair_u32 = sm_nf4_lut[db];
+                    f16x2 pair_h;
+                    __builtin_memcpy(&pair_h, &pair_u32, 4);
+                    float nv = (float)((cp.idx & 1) ? pair_h[1] : pair_h[0]);
+                    v = fmaf(dt_ph, nv * v28_sc(sc_u16, d_sc) * sgn, v);
+                }
+                float sc_pf = v28_sc(sc_u16, L::SC_PAT_FILM);
+                float pf0 = (float)wb[L::OFF_PAT_FILM + fam] * sc_pf;
+                float pf1 = (float)wb[L::OFF_PAT_FILM + 5 + fam] * sc_pf;
+                pv_lane = v * fmaf(phase2, pf1, fmaf(phase, pf0, 1.0f));
+            }
+        }
+    }
 
     float h0 = readlane_f32(pv_lane, 0), v0 = readlane_f32(pv_lane, 4);
     float h1 = readlane_f32(pv_lane, 1), v1 = readlane_f32(pv_lane, 5);
@@ -563,12 +601,12 @@ __device__ __forceinline__ void eval_one_board_v29(
     else if (lane == 31) aux_lane = phase2;
 
     const int8_t* gw = wb + L::OFF_GLOB_W;
-    float g_ctx0 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[0 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 0)), 0);
-    float g_ctx1 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[1 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 1)), 0);
-    float g_ctx2 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[2 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 2)), 0);
-    float g_ctx3 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[3 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 3)), 0);
-    float g_ctx4 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[4 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 4)), 0);
-    float g_ctx5 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[5 * 32 + lane]) * v28_sc(sc_u16, L::SC_GLOB_W + 5)), 0);
+    float g_ctx0 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[0 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(0))), 0);
+    float g_ctx1 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[1 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(1))), 0);
+    float g_ctx2 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[2 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(2))), 0);
+    float g_ctx3 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[3 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(3))), 0);
+    float g_ctx4 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[4 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(4))), 0);
+    float g_ctx5 = readlane_f32(fast_tanh_f32(wave32_sum_v19(aux_lane * (float)gw[5 * 32 + lane]) * v28_sc(sc_u16, L::sc_glob_w(5))), 0);
 
     // Compact Stem WMMA + Hoisted Channel Bias (4 stripes fused per ck -> -1,600 insns!)
     f16x8 x[4][CK];
@@ -586,10 +624,10 @@ __device__ __forceinline__ void eval_one_board_v29(
 
         int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
         int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
-        float sc_p0 = v28_sc(sc_u16, L::SC_STEM_POS_B + orb0);
-        float sc_p1 = v28_sc(sc_u16, L::SC_STEM_POS_B + orb1);
-        float sc_p2 = v28_sc(sc_u16, L::SC_STEM_POS_B + orb2);
-        float sc_p3 = v28_sc(sc_u16, L::SC_STEM_POS_B + orb3);
+        float sc_p0 = v28_sc(sc_u16, L::sc_stem_pos_b(orb0));
+        float sc_p1 = v28_sc(sc_u16, L::sc_stem_pos_b(orb1));
+        float sc_p2 = v28_sc(sc_u16, L::sc_stem_pos_b(orb2));
+        float sc_p3 = v28_sc(sc_u16, L::sc_stem_pos_b(orb3));
         const int8_t* spb0 = spb + orb0 * C;
         const int8_t* spb1 = spb + orb1 * C;
         const int8_t* spb2 = spb + orb2 * C;
@@ -606,10 +644,10 @@ __device__ __forceinline__ void eval_one_board_v29(
         f16x2 sc_sph1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_PH_W + 1);
         f16x2 sc_sqg0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_Q_G  + 0);
         f16x2 sc_sqg1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_Q_G  + 1);
-        f16x2 sc_p0_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb0);
-        f16x2 sc_p1_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb1);
-        f16x2 sc_p2_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb2);
-        f16x2 sc_p3_2   = v28_sc_f16x2_splat(sc_u16, L::SC_STEM_POS_B + orb3);
+        f16x2 sc_p0_2   = v28_sc_f16x2_splat(sc_u16, L::sc_stem_pos_b(orb0));
+        f16x2 sc_p1_2   = v28_sc_f16x2_splat(sc_u16, L::sc_stem_pos_b(orb1));
+        f16x2 sc_p2_2   = v28_sc_f16x2_splat(sc_u16, L::sc_stem_pos_b(orb2));
+        f16x2 sc_p3_2   = v28_sc_f16x2_splat(sc_u16, L::sc_stem_pos_b(orb3));
         f16x2 ptot_2    = {(_Float16)pat_tot, (_Float16)pat_tot};
         f16x2 sph_2     = {(_Float16)phase,   (_Float16)phase};
         f16x2 sph2_2    = {(_Float16)phase2,  (_Float16)phase2};
@@ -642,7 +680,8 @@ __device__ __forceinline__ void eval_one_board_v29(
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 int c0 = cb + k * 2;
-                f16x2 sw2  = v28_sc_f16x2_pair(sc_u16, L::SC_STEM_W + c0);
+                f16x2 sw2  = USE_P2 ? v28_sc_f16x2_splat(sc_u16, L::SC_STEM_W)
+                                    : v28_sc_f16x2_pair(sc_u16, L::SC_STEM_W + c0);
                 f16x2 sh   = ptot_2 * (pair_of_s(v_spg, k) * sc_spg_2)
                            + sph_2  * (pair_of_s(v_sph0, k) * sc_sph0_2)
                            + sph2_2 * (pair_of_s(v_sph1, k) * sc_sph1_2);
@@ -671,19 +710,22 @@ __device__ __forceinline__ void eval_one_board_v29(
         int boff = L::blk_off(tick);
         int bsc  = L::blk_sc_base(tick);
 
-        const f16x2 sc_trg_2 = v28_sc_f16x2_splat(sc_u16, L::SC_TICK_RMS_G + tick);
-        const f16x2 sc_tg_2  = v28_sc_f16x2_splat(sc_u16, L::SC_TICK_G     + tick);
-        const f16x2 sc_tb_2  = v28_sc_f16x2_splat(sc_u16, L::SC_TICK_B     + tick);
-        const f16x2 sc_ax0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_AX_W + 0); // 0.125f applied to rs/cs in f16x2!
-        const f16x2 sc_ax1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_AX_W + 1); // 1/64 applied to gs in f16x2!
-        const f16x2 sc_ax2_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_AX_W + 2); // 0.125f applied to diag in f16x2!
+        const f16x2 sc_trg_2 = v28_sc_f16x2_splat(sc_u16, L::sc_tick_rms_g(tick));
+        const f16x2 sc_tg_2  = v28_sc_f16x2_splat(sc_u16, L::sc_tick_g(tick));
+        const f16x2 sc_tb_2  = v28_sc_f16x2_splat(sc_u16, L::sc_tick_b(tick));
+        const f16x2 sc_ax0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_ax_w(0)); // 0.125f applied to rs/cs in f16x2!
+        const f16x2 sc_ax1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_ax_w(1)); // 1/64 applied to gs in f16x2!
+        const f16x2 sc_ax2_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_ax_w(2)); // 0.125f applied to diag in f16x2!
         const f16x2 sc_db_2  = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_DW_B);
-        const f16x2 sc_ph0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_PH_W + 0);
-        const f16x2 sc_ph1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_PH_W + 1);
-        const f16x2 sc_fg0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_FILM_G + 0);
-        const f16x2 sc_fg1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_FILM_G + 1);
+        const f16x2 sc_ph0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_ph_w(0));
+        const f16x2 sc_ph1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_ph_w(1));
+        const f16x2 sc_fg0_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_film_g(0));
+        const f16x2 sc_fg1_2 = v28_sc_f16x2_splat(sc_u16, bsc + L::bsc_film_g(1));
         const f16x2 sc_b1_2  = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_PW1_B);
         const f16x2 sc_b2_2  = v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_PW2_B);
+        const f16x2 sc_dw0_p2 = USE_P2 ? v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_DW_W + 0) : f16x2{0,0};
+        const f16x2 sc_dw1_p2 = USE_P2 ? v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_DW_W + 1) : f16x2{0,0};
+        const f16x2 sc_dw2_p2 = USE_P2 ? v28_sc_f16x2_splat(sc_u16, bsc + L::BSC_DW_W + 2) : f16x2{0,0};
         const f16x2 ph_2     = {(_Float16)phase,  (_Float16)phase};
         const f16x2 ph2_2    = {(_Float16)phase2, (_Float16)phase2};
         const f16x2 c1_2     = {(_Float16)1.0f,   (_Float16)1.0f};
@@ -755,10 +797,17 @@ __device__ __forceinline__ void eval_one_board_v29(
                 const uint16_t* dw16 = reinterpret_cast<const uint16_t*>(dw + c0 * 3);
                 const uint32_t dw_lo = (uint32_t)dw16[0] | ((uint32_t)dw16[1] << 16);
                 const uint32_t dw_hi = (uint32_t)dw16[2];
-                f16x2 sc_dwg = v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_DW_W + c0) * gam;
-                f16x2 kc = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0300u)) * sc_dwg;
-                f16x2 ko = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0401u)) * sc_dwg;
-                f16x2 kd = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0502u)) * sc_dwg;
+                f16x2 kc, ko, kd;
+                if constexpr (USE_P2) {
+                    kc = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0300u)) * (sc_dw0_p2 * gam);
+                    ko = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0401u)) * (sc_dw1_p2 * gam);
+                    kd = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0502u)) * (sc_dw2_p2 * gam);
+                } else {
+                    f16x2 sc_dwg = v28_sc_f16x2_pair(sc_u16, bsc + L::BSC_DW_W + c0) * gam;
+                    kc = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0300u)) * sc_dwg;
+                    ko = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0401u)) * sc_dwg;
+                    kd = i8x2_u16_to_f16x2(__builtin_amdgcn_perm(dw_hi, dw_lo, 0x0C0C0502u)) * sc_dwg;
+                }
 
                 f16x2 n0 = pop_rot_f16x2(x0w0, x0w1, x0w2, x0w3) * (inv0_2 * g2);
                 f16x2 n1 = pop_rot_f16x2(x1w0, x1w1, x1w2, x1w3) * (inv1_2 * g2);
@@ -971,10 +1020,10 @@ __device__ __forceinline__ void eval_one_board_v29(
                 a2 = dot_ctx8(se1_2, a2);
                 a3 = dot_ctx8(se1_3, a3);
             }
-            float sh0 = readlane_f32(hswish_f32(a0 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 0)), 0);
-            float sh1 = readlane_f32(hswish_f32(a1 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 1)), 0);
-            float sh2 = readlane_f32(hswish_f32(a2 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 2)), 0);
-            float sh3 = readlane_f32(hswish_f32(a3 * v28_sc(sc_u16, L::se_sc_w1(s_idx) + 3)), 0);
+            float sh0 = readlane_f32(hswish_f32(a0 * v28_sc(sc_u16, L::se_sc_w1_row(s_idx, 0))), 0);
+            float sh1 = readlane_f32(hswish_f32(a1 * v28_sc(sc_u16, L::se_sc_w1_row(s_idx, 1))), 0);
+            float sh2 = readlane_f32(hswish_f32(a2 * v28_sc(sc_u16, L::se_sc_w1_row(s_idx, 2))), 0);
+            float sh3 = readlane_f32(hswish_f32(a3 * v28_sc(sc_u16, L::se_sc_w1_row(s_idx, 3))), 0);
             const f16x2 sh01 = {(_Float16)sh0, (_Float16)sh1};
             const f16x2 sh23 = {(_Float16)sh2, (_Float16)sh3};
 
@@ -990,9 +1039,9 @@ __device__ __forceinline__ void eval_one_board_v29(
                     i8x4_u32_to_f16x2((uint32_t)w01,         w0_lo, w0_hi);
                     i8x4_u32_to_f16x2((uint32_t)(w01 >> 32), w1_lo, w1_hi);
                     float z0 = __builtin_amdgcn_fdot2(w0_hi, sh23, __builtin_amdgcn_fdot2(w0_lo, sh01, 0.0f, false), false)
-                             * v28_sc(sc_u16, L::se_sc_w2(s_idx) + c0);
+                             * v28_sc(sc_u16, L::se_sc_w2_row(s_idx, c0));
                     float z1 = __builtin_amdgcn_fdot2(w1_hi, sh23, __builtin_amdgcn_fdot2(w1_lo, sh01, 0.0f, false), false)
-                             * v28_sc(sc_u16, L::se_sc_w2(s_idx) + c1);
+                             * v28_sc(sc_u16, L::se_sc_w2_row(s_idx, c1));
                     f16x2 gate2 = {
                         (_Float16)(2.0f * __builtin_amdgcn_rcpf(1.0f + __expf(-z0))),
                         (_Float16)(2.0f * __builtin_amdgcn_rcpf(1.0f + __expf(-z1)))
@@ -1015,14 +1064,14 @@ __device__ __forceinline__ void eval_one_board_v29(
         if (tick == L::MID_TICK) {
             int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
             int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
-            f16x2 sm0_0 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb0);
-            f16x2 sm1_0 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb0) * ph_2;
-            f16x2 sm0_1 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb1);
-            f16x2 sm1_1 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb1) * ph_2;
-            f16x2 sm0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb2);
-            f16x2 sm1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb2) * ph_2;
-            f16x2 sm0_3 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + orb3);
-            f16x2 sm1_3 = v28_sc_f16x2_splat(sc_u16, L::SC_MID_POS_B + L::ORBITS + orb3) * ph_2;
+            f16x2 sm0_0 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(0, orb0));
+            f16x2 sm1_0 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(1, orb0)) * ph_2;
+            f16x2 sm0_1 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(0, orb1));
+            f16x2 sm1_1 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(1, orb1)) * ph_2;
+            f16x2 sm0_2 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(0, orb2));
+            f16x2 sm1_2 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(1, orb2)) * ph_2;
+            f16x2 sm0_3 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(0, orb3));
+            f16x2 sm1_3 = v28_sc_f16x2_splat(sc_u16, L::sc_mid_pos_b(1, orb3)) * ph_2;
             const int8_t* m0_0 = wb + L::OFF_MID_POS_B + orb0 * C, *m1_0 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb0) * C;
             const int8_t* m0_1 = wb + L::OFF_MID_POS_B + orb1 * C, *m1_1 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb1) * C;
             const int8_t* m0_2 = wb + L::OFF_MID_POS_B + orb2 * C, *m1_2 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb2) * C;
@@ -1129,12 +1178,12 @@ __device__ __forceinline__ void eval_one_board_v29(
             sp0 = readlane_f32(fast_tanh_f32((sp0 + swap16_f32(sp0)) * v28_sc(sc_u16, L::SC_POL_XM_W1 + 0)), 0);
             sp1 = readlane_f32(fast_tanh_f32((sp1 + swap16_f32(sp1)) * v28_sc(sc_u16, L::SC_POL_XM_W1 + 1)), 0);
 
-            float ps_w0 = pb0   * v28_sc(sc_u16, L::SC_POL_W2 + 0);
-            float ps_w1 = pb1_p * v28_sc(sc_u16, L::SC_POL_W2 + 1);
-            float ps_w2 = pb2_p * v28_sc(sc_u16, L::SC_POL_W2 + 2);
-            float ps_w3 = pb3   * v28_sc(sc_u16, L::SC_POL_W2 + 3);
-            float ps_w4 = pb4_p * v28_sc(sc_u16, L::SC_POL_W2 + 4);
-            float ps_w5 = pb5_p * v28_sc(sc_u16, L::SC_POL_W2 + 5);
+            float ps_w0 = pb0   * v28_sc(sc_u16, L::sc_pol_w2(0));
+            float ps_w1 = pb1_p * v28_sc(sc_u16, L::sc_pol_w2(1));
+            float ps_w2 = pb2_p * v28_sc(sc_u16, L::sc_pol_w2(2));
+            float ps_w3 = pb3   * v28_sc(sc_u16, L::sc_pol_w2(3));
+            float ps_w4 = pb4_p * v28_sc(sc_u16, L::sc_pol_w2(4));
+            float ps_w5 = pb5_p * v28_sc(sc_u16, L::sc_pol_w2(5));
 
             const f16x2 ps_w0_2 = {(_Float16)ps_w0, (_Float16)ps_w0};
             const f16x2 ps_w1_2 = {(_Float16)ps_w1, (_Float16)ps_w1};
@@ -1156,14 +1205,14 @@ __device__ __forceinline__ void eval_one_board_v29(
 
             int orb0 = sq_d4_orbit(0  + sq16), orb1 = sq_d4_orbit(16 + sq16);
             int orb2 = sq_d4_orbit(32 + sq16), orb3 = sq_d4_orbit(48 + sq16);
-            const f16x2 sc_pe0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb0) * f16x2{(_Float16)w_early, (_Float16)w_early};
-            const f16x2 sc_pl0_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb0) * f16x2{(_Float16)w_late, (_Float16)w_late};
-            const f16x2 sc_pe1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb1) * f16x2{(_Float16)w_early, (_Float16)w_early};
-            const f16x2 sc_pl1_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb1) * f16x2{(_Float16)w_late, (_Float16)w_late};
-            const f16x2 sc_pe2_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb2) * f16x2{(_Float16)w_early, (_Float16)w_early};
-            const f16x2 sc_pl2_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb2) * f16x2{(_Float16)w_late, (_Float16)w_late};
-            const f16x2 sc_pe3_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + orb3) * f16x2{(_Float16)w_early, (_Float16)w_early};
-            const f16x2 sc_pl3_2 = v28_sc_f16x2_splat(sc_u16, L::SC_POL_POS_B1 + L::ORBITS + orb3) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe0_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(0, orb0)) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl0_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(1, orb0)) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe1_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(0, orb1)) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl1_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(1, orb1)) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe2_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(0, orb2)) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl2_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(1, orb2)) * f16x2{(_Float16)w_late, (_Float16)w_late};
+            const f16x2 sc_pe3_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(0, orb3)) * f16x2{(_Float16)w_early, (_Float16)w_early};
+            const f16x2 sc_pl3_2 = v28_sc_f16x2_splat(sc_u16, L::sc_pol_pos_b1(1, orb3)) * f16x2{(_Float16)w_late, (_Float16)w_late};
 
             #pragma unroll 1
             for (int pt = 0; pt < 2; ++pt) {
@@ -1206,7 +1255,7 @@ __device__ __forceinline__ void eval_one_board_v29(
                     d = __builtin_amdgcn_fdot2(pair_of_p(wc, 1), pcx1, d, false);
                     d = __builtin_amdgcn_fdot2(pair_of_p(wc, 2), pcx2, d, false);
                     d = __builtin_amdgcn_fdot2(pair_of_p(wc, 3), pcx3, d, false);
-                    return d * v28_sc(sc_u16, L::SC_POL_CTX_W2 + m_idx);
+                    return d * v28_sc(sc_u16, L::sc_pol_ctx_w2(m_idx));
                 };
 
                 float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f;
@@ -1217,8 +1266,10 @@ __device__ __forceinline__ void eval_one_board_v29(
                              + pair_of_p(v_w22, k) * ps_w2_2 + pair_of_p(v_w23, k) * ps_w3_2
                              + pair_of_p(v_w24, k) * ps_w4_2 + pair_of_p(v_w25, k) * ps_w5_2;
                     f16x2 w2_2 = bw + f16x2{(_Float16)ctx_dot(m0), (_Float16)ctx_dot(m0 + 1)};
+                    f16x2 sc_pw1_2 = USE_P2 ? v28_sc_f16x2_splat(sc_u16, L::SC_POL_W1)
+                                            : v28_sc_f16x2_pair(sc_u16, L::SC_POL_W1 + m0);
                     f16x2 g2 = (c1_p + pair_of_p(v_fg0, k) * pfg0_s + pair_of_p(v_fg1, k) * pfg1_s)
-                             * (v28_sc_f16x2_pair(sc_u16, L::SC_POL_W1 + m0) * c8_p);
+                             * (sc_pw1_2 * c8_p);
                     f16x2 bph = pair_of_p(v_ph0, k) * pph0_s + pair_of_p(v_ph1, k) * pph1_s;
                     f16x2 b0  = bph + pair_of_p(v_pe0, k) * sc_pe0_2 + pair_of_p(v_pl0, k) * sc_pl0_2;
                     f16x2 b1  = bph + pair_of_p(v_pe1, k) * sc_pe1_2 + pair_of_p(v_pl1, k) * sc_pl1_2;
@@ -1357,14 +1408,14 @@ __device__ __forceinline__ void eval_one_board_v29(
         float vv = 0.0f, ww = 0.0f;
         #pragma unroll
         for (int b = 0; b < L::N_PB; ++b) {
-            float d_val = wave32_sum_v19(vh * (float)vw2[b * L::VAL_H + lane]) * v28_sc(sc_u16, L::SC_VAL_W2 + b);
-            float d_win = wave32_sum_v19(vh * (float)ww2[b * L::VAL_H + lane]) * v28_sc(sc_u16, L::SC_WIN_W2 + b);
+            float d_val = wave32_sum_v19(vh * (float)vw2[b * L::VAL_H + lane]) * v28_sc(sc_u16, L::sc_val_w2(b));
+            float d_win = wave32_sum_v19(vh * (float)ww2[b * L::VAL_H + lane]) * v28_sc(sc_u16, L::sc_win_w2(b));
             if (lane == 0) {
                 float sk = ((float)vskip[b * 5 + 0] * ps0
                           + (float)vskip[b * 5 + 1] * ps1
                           + (float)vskip[b * 5 + 2] * ps2
                           + (float)vskip[b * 5 + 3] * ps3
-                          + (float)vskip[b * 5 + 4] * ps4) * v28_sc(sc_u16, L::SC_VAL_SKIP + b);
+                          + (float)vskip[b * 5 + 4] * ps4) * v28_sc(sc_u16, L::sc_val_skip(b));
                 vv += pb6[b] * (d_val + (float)vb2[b] * sc_vb2 + sk);
                 ww += pb6[b] * (d_win + (float)wb2[b] * sc_wb2);
             }
@@ -1374,7 +1425,7 @@ __device__ __forceinline__ void eval_one_board_v29(
     }
 }
 
-template <int WG_THREADS, bool COMPILE_POLICY, bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <int WG_THREADS, bool COMPILE_POLICY, bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 __global__ __launch_bounds__(WG_THREADS, 1)
 void eval_lds_v29_kernel(
     const uint8_t* __restrict__ g_blob,
@@ -1384,7 +1435,7 @@ void eval_lds_v29_kernel(
     float* __restrict__ g_wins,
     float* __restrict__ g_policies
 ) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     __shared__ __align__(16) uint8_t  smem[L::TOTAL_BYTES];
     __shared__ __align__(16) uint32_t sm_lut256[USE_NF4 ? 256 : 1];
     if constexpr (USE_NF4) init_nf4_lut256_lds<WG_THREADS>(sm_lut256);
@@ -1399,7 +1450,7 @@ void eval_lds_v29_kernel(
     BoardInputV5 bi = g_boards[b_idx];
     float val_d = 0.0f, win_l = 0.0f;
     float* pol_ptr = (COMPILE_POLICY && g_policies) ? (g_policies + (size_t)b_idx * 64) : nullptr;
-    eval_one_board_v29<COMPILE_POLICY, LAST_BLK_Q8, USE_NF4>(
+    eval_one_board_v29<COMPILE_POLICY, LAST_BLK_Q8, USE_NF4, USE_P2>(
         smem, bi.P, bi.O, COMPILE_POLICY && (g_policies != nullptr), val_d, win_l, pol_ptr,
         USE_NF4 ? sm_lut256 : nullptr);
     if (lane == 0) {
@@ -1408,7 +1459,7 @@ void eval_lds_v29_kernel(
     }
 }
 
-template <int WG_THREADS, bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <int WG_THREADS, bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 __global__ __launch_bounds__(WG_THREADS, 1)
 void eval_lds_v29_mixed_kernel(
     const uint8_t* __restrict__ g_blob,
@@ -1419,7 +1470,7 @@ void eval_lds_v29_mixed_kernel(
     float* __restrict__ g_wins,
     float* __restrict__ g_policies
 ) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     __shared__ __align__(16) uint8_t  smem[L::TOTAL_BYTES];
     __shared__ __align__(16) uint32_t sm_lut256[USE_NF4 ? 256 : 1];
     if constexpr (USE_NF4) init_nf4_lut256_lds<WG_THREADS>(sm_lut256);
@@ -1435,7 +1486,7 @@ void eval_lds_v29_mixed_kernel(
     float val_d = 0.0f, win_l = 0.0f;
     const bool want_pol = (b_idx < n_pol) && (g_policies != nullptr);
     float* pol_ptr = want_pol ? (g_policies + (size_t)b_idx * 64) : nullptr;
-    eval_one_board_v29<true, LAST_BLK_Q8, USE_NF4>(
+    eval_one_board_v29<true, LAST_BLK_Q8, USE_NF4, USE_P2>(
         smem, bi.P, bi.O, want_pol, val_d, win_l, pol_ptr,
         USE_NF4 ? sm_lut256 : nullptr);
     if (lane == 0) {
@@ -1551,7 +1602,47 @@ void eval_lds_v29n_mixed_kernel(const uint8_t* __restrict__ g_blob, const BoardI
     float val_d = 0.0f, win_l = 0.0f;
     const bool want_pol = (b_idx < n_pol) && (g_policies != nullptr);
     float* pol_ptr = want_pol ? (g_policies + (size_t)b_idx * 64) : nullptr;
-    eval_one_board_v29<true, true, true>(smem, bi.P, bi.O, want_pol, val_d, win_l, pol_ptr, sm_lut256);
+    eval_one_board_v29<true, true, true, false>(smem, bi.P, bi.O, want_pol, val_d, win_l, pol_ptr, sm_lut256);
+    if ((threadIdx.x & 31) == 0) { g_values[b_idx] = val_d; g_wins[b_idx] = win_l; }
+}
+
+// O29P ("O29P", arch=21, 64,304 B payload + 1,024 B synthesized NF4 Pair-LUT = 65,328 B <= 65,331 B CU-LDS!)
+template <int WG_THREADS, bool COMPILE_POLICY>
+__global__ __launch_bounds__(WG_THREADS, 1)
+void eval_lds_v29p_kernel(const uint8_t* __restrict__ g_blob, const BoardInputV5* __restrict__ g_boards, int n_boards,
+                          float* __restrict__ g_values, float* __restrict__ g_wins, float* __restrict__ g_policies) {
+    using L = Aoi64V29PLayout;
+    __shared__ __align__(16) uint8_t  smem[L::TOTAL_BYTES];
+    __shared__ __align__(16) uint32_t sm_lut256[256];
+    init_nf4_lut256_lds<WG_THREADS>(sm_lut256);
+    load_model_to_lds_v28<WG_THREADS, L::TOTAL_BYTES>(g_blob, smem);
+    constexpr int WAVES_PER_WG = WG_THREADS / 32;
+    const int b_idx = blockIdx.x * WAVES_PER_WG + (threadIdx.x >> 5);
+    if (b_idx >= n_boards) return;
+    BoardInputV5 bi = g_boards[b_idx];
+    float val_d = 0.0f, win_l = 0.0f;
+    float* pol_ptr = (COMPILE_POLICY && g_policies) ? (g_policies + (size_t)b_idx * 64) : nullptr;
+    eval_one_board_v29<COMPILE_POLICY, true, true, true>(smem, bi.P, bi.O, COMPILE_POLICY && (g_policies != nullptr), val_d, win_l, pol_ptr, sm_lut256);
+    if ((threadIdx.x & 31) == 0) { g_values[b_idx] = val_d; g_wins[b_idx] = win_l; }
+}
+
+template <int WG_THREADS>
+__global__ __launch_bounds__(WG_THREADS, 1)
+void eval_lds_v29p_mixed_kernel(const uint8_t* __restrict__ g_blob, const BoardInputV5* __restrict__ g_boards, int n_pol, int n_total,
+                                float* __restrict__ g_values, float* __restrict__ g_wins, float* __restrict__ g_policies) {
+    using L = Aoi64V29PLayout;
+    __shared__ __align__(16) uint8_t  smem[L::TOTAL_BYTES];
+    __shared__ __align__(16) uint32_t sm_lut256[256];
+    init_nf4_lut256_lds<WG_THREADS>(sm_lut256);
+    load_model_to_lds_v28<WG_THREADS, L::TOTAL_BYTES>(g_blob, smem);
+    constexpr int WAVES_PER_WG = WG_THREADS / 32;
+    const int b_idx = blockIdx.x * WAVES_PER_WG + (threadIdx.x >> 5);
+    if (b_idx >= n_total) return;
+    BoardInputV5 bi = g_boards[b_idx];
+    float val_d = 0.0f, win_l = 0.0f;
+    const bool want_pol = (b_idx < n_pol) && (g_policies != nullptr);
+    float* pol_ptr = want_pol ? (g_policies + (size_t)b_idx * 64) : nullptr;
+    eval_one_board_v29<true, true, true, true>(smem, bi.P, bi.O, want_pol, val_d, win_l, pol_ptr, sm_lut256);
     if ((threadIdx.x & 31) == 0) { g_values[b_idx] = val_d; g_wins[b_idx] = win_l; }
 }
 

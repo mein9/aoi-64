@@ -889,7 +889,7 @@ public:
     HipLdsEvaluatorEngineV17() = default;
     ~HipLdsEvaluatorEngineV17() { destroy(); }
 
-    static inline bool is_v17_arch(int a) { return a >= 5 && a <= 20; }
+    static inline bool is_v17_arch(int a) { return a >= 5 && a <= 21; }
 
     static constexpr int MAX_PIPE_SLOTS = 4;
 
@@ -908,6 +908,8 @@ public:
         zc_in_ = zci ? (std::atoi(zci) != 0) : false;
         const char* spw = std::getenv("OTHELLO_TB_SPIN_WAIT");
         spin_wait_ = spw ? (std::atoi(spw) != 0) : true;
+        const char* psl = std::getenv("OTHELLO_TB_PIPE_SLOTS");
+        num_pipe_slots_ = psl ? std::max(2, std::min(MAX_PIPE_SLOTS, std::atoi(psl))) : 2;
         const char* wg128 = std::getenv("OTHELLO_V29_WG128_MAXB");
         v29_wg128_maxb_ = wg128 ? std::atoi(wg128) : 0;
         out_stride_ = max_batch_;
@@ -921,7 +923,7 @@ public:
         unsigned int in_hflags = (zero_copy_ || zc_in_) ? (hipHostMallocMapped | hipHostMallocWriteCombined) : hipHostMallocDefault;
         unsigned int out_hflags = zero_copy_ ? hipHostMallocMapped : hipHostMallocDefault;
         size_t out_floats = (size_t)out_stride_ * 2 + (size_t)max_batch_ * 64;
-        for (int s = 0; s < MAX_PIPE_SLOTS; ++s) {
+        for (int s = 0; s < num_pipe_slots_; ++s) {
             HIP_CHECK_V7(hipStreamCreateWithFlags(&streams_[s], hipStreamNonBlocking));
             HIP_CHECK_V7(hipEventCreateWithFlags(&events_[s], hipEventDisableTiming));
             HIP_CHECK_V7(hipHostMalloc(&h_boards_[s], (size_t)max_batch_ * sizeof(othello_v5::BoardInputV5), in_hflags));
@@ -979,7 +981,7 @@ public:
     }
 
     int max_batch() const { return !is_v17_arch(arch_) ? base_.max_batch() : max_batch_; }
-    int max_pipe_slots() const { return !is_v17_arch(arch_) ? 2 : MAX_PIPE_SLOTS; }
+    int max_pipe_slots() const { return !is_v17_arch(arch_) ? 2 : num_pipe_slots_; }
     othello_v5::BoardInputV5* host_boards_ptr(int slot) { return !is_v17_arch(arch_) ? base_.host_boards_ptr(slot) : h_boards_[slot]; }
     const float* host_values_ptr(int slot)   const { return !is_v17_arch(arch_) ? base_.host_values_ptr(slot)   : h_values_[slot]; }
     const float* host_wins_ptr(int slot)     const { return !is_v17_arch(arch_) ? base_.host_wins_ptr(slot)     : h_wins_[slot]; }
@@ -1124,6 +1126,20 @@ public:
                 if (need_policy) hipLaunchKernelGGL((othello_v9::eval_lds_v29n_kernel<WG29, true>),  dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], d_policies_[slot]);
                 else             hipLaunchKernelGGL((othello_v9::eval_lds_v29n_kernel<WG29, false>), dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], nullptr);
             }
+        } else if (arch_ == 21) {
+            // arch == 21: V29p ("O29P", O29N_P2: Base-INT8 + C24/D7 NF4-Delta + PAT-FiLM + LeanSc++, 65,328 B <= 65,331 B CU-LDS!)
+            const uint8_t* d_blob29 = reinterpret_cast<const uint8_t*>(d_model_);
+            if (B <= v29_wg128_maxb_) {
+                constexpr int WG29 = 128;
+                int blocks29 = (B + 3) / 4;
+                if (need_policy) hipLaunchKernelGGL((othello_v9::eval_lds_v29p_kernel<WG29, true>),  dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], d_policies_[slot]);
+                else             hipLaunchKernelGGL((othello_v9::eval_lds_v29p_kernel<WG29, false>), dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], nullptr);
+            } else {
+                constexpr int WG29 = 256;
+                int blocks29 = (B + 7) / 8;
+                if (need_policy) hipLaunchKernelGGL((othello_v9::eval_lds_v29p_kernel<WG29, true>),  dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], d_policies_[slot]);
+                else             hipLaunchKernelGGL((othello_v9::eval_lds_v29p_kernel<WG29, false>), dim3(blocks29), dim3(WG29), 0, st, d_blob29, d_boards_[slot], B, d_values_[slot], d_wins_[slot], nullptr);
+            }
         } else {
             // arch == 7: V19-5Fam-VOnly ("OX19", 0B runtime policy -> Value+Win ONLY!)
             hipLaunchKernelGGL((othello_v9::eval_lds_v19_kernel<WG>), dim3(blocks), dim3(WG), 0, st, d_model_, d_boards_[slot], B, d_values_[slot], d_wins_[slot]);
@@ -1226,6 +1242,15 @@ public:
                 hipLaunchKernelGGL((othello_v9::eval_lds_v29n_mixed_kernel<256>), dim3((B_tot + 7) / 8), dim3(256), 0, st,
                                    d_blob29, d_boards_[slot], B_pol, B_tot, d_values_[slot], d_wins_[slot], d_policies_[slot]);
             }
+        } else if (arch_ == 21) {
+            const uint8_t* d_blob29 = reinterpret_cast<const uint8_t*>(d_model_);
+            if (B_tot <= v29_wg128_maxb_) {
+                hipLaunchKernelGGL((othello_v9::eval_lds_v29p_mixed_kernel<128>), dim3((B_tot + 3) / 4), dim3(128), 0, st,
+                                   d_blob29, d_boards_[slot], B_pol, B_tot, d_values_[slot], d_wins_[slot], d_policies_[slot]);
+            } else {
+                hipLaunchKernelGGL((othello_v9::eval_lds_v29p_mixed_kernel<256>), dim3((B_tot + 7) / 8), dim3(256), 0, st,
+                                   d_blob29, d_boards_[slot], B_pol, B_tot, d_values_[slot], d_wins_[slot], d_policies_[slot]);
+            }
         } else {
             hipLaunchKernelGGL((othello_v9::eval_lds_v17_la_mixed_kernel<WG>), dim3(blocks), dim3(WG), 0, st,
                                d_model_, d_boards_[slot], B_pol, B_tot, d_values_[slot], d_wins_[slot], d_policies_[slot]);
@@ -1308,6 +1333,9 @@ public:
         } else if (arch_ == 20) {
             const uint8_t* d_blob29 = reinterpret_cast<const uint8_t*>(d_model_);
             hipLaunchKernelGGL((othello_v9::eval_lds_v29n_kernel<256, false>), dim3(1), dim3(256), 0, st, d_blob29, d_wake_boards_, 8, d_wake_values_, d_wake_wins_, nullptr);
+        } else if (arch_ == 21) {
+            const uint8_t* d_blob29 = reinterpret_cast<const uint8_t*>(d_model_);
+            hipLaunchKernelGGL((othello_v9::eval_lds_v29p_kernel<256, false>), dim3(1), dim3(256), 0, st, d_blob29, d_wake_boards_, 8, d_wake_values_, d_wake_wins_, nullptr);
         }
     }
 
@@ -1318,6 +1346,7 @@ private:
     bool zc_in_ = true;
     bool spin_wait_ = true;
     int arch_ = 0;
+    int num_pipe_slots_ = 2;
     int v29_wg128_maxb_ = 0;
     int max_batch_ = 2048;
     int out_stride_ = 512;
@@ -1400,6 +1429,7 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("OTHELLO_TB_DIRECT_EXACT20")) cfg.direct_exact_20 = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_PREFETCH_B"))  cfg.prefetch_b = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_PREFETCH_PMIN")) cfg.prefetch_pmin = std::atof(e);
+    if (const char* e = std::getenv("OTHELLO_TB_PREF_CHAIN"))  cfg.pref_chain = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_SEL_THREADS")) cfg.sel_threads = std::atoi(e);
     if (const char* e = std::getenv("OTHELLO_TB_PIN_CCD0"))    cfg.pin_ccd0 = (std::atoi(e) != 0);
     if (const char* e = std::getenv("OTHELLO_TB_MIN_MM_V"))    cfg.min_mm_v = std::atoi(e);
@@ -1726,6 +1756,22 @@ int main(int argc, char** argv) {
             model.resize(raw29.size() / sizeof(int16_t));
             std::memcpy(model.data(), raw29.data(), raw29.size());
             v7_arch = 20;
+        } else if (peek_magic == othello_v9::MAGIC_AOI64_V29P) {
+            FILE* f29 = std::fopen(model_path.c_str(), "rb");
+            if (!f29) { std::fprintf(stderr, "Cannot open V29P model %s\n", model_path.c_str()); return 1; }
+            std::vector<uint8_t> raw29(othello_v9::Aoi64V29PLayout::TOTAL_BYTES);
+            if (std::fread(raw29.data(), 1, raw29.size(), f29) != raw29.size()) {
+                std::fprintf(stderr, "Short V29P model read: %s\n", model_path.c_str());
+                std::fclose(f29); return 1;
+            }
+            std::fclose(f29);
+            if (!othello_v9::validate_v29p_blob(raw29.data(), raw29.size())) {
+                std::fprintf(stderr, "Invalid V29P (O29P) model: %s\n", model_path.c_str());
+                return 1;
+            }
+            model.resize(raw29.size() / sizeof(int16_t));
+            std::memcpy(model.data(), raw29.data(), raw29.size());
+            v7_arch = 21;
         } else {
             model = othello_v9::load_model_file_v9(model_path, v7_arch);
         }
@@ -1749,6 +1795,10 @@ int main(int argc, char** argv) {
         orderer = std::move(o);
     } else if (v7_arch == 20) {
         auto o = std::make_unique<CpuPatternOrdererO28<othello_v9::Aoi64V29NLayout>>();
+        o->init(reinterpret_cast<const uint8_t*>(model.data()));
+        orderer = std::move(o);
+    } else if (v7_arch == 21) {
+        auto o = std::make_unique<CpuPatternOrdererO28<othello_v9::Aoi64V29PLayout>>();
         o->init(reinterpret_cast<const uint8_t*>(model.data()));
         orderer = std::move(o);
     } else if (v7_arch == 15) {
@@ -1799,6 +1849,7 @@ int main(int argc, char** argv) {
         else if (v7_arch == 18) othello_v9::cpu_eval_dual_v29b(reinterpret_cast<const uint8_t*>(model.data()), tP, tO, cv, cw, cp);
         else if (v7_arch == 19) othello_v9::cpu_eval_dual_v29c(reinterpret_cast<const uint8_t*>(model.data()), tP, tO, cv, cw, cp);
         else if (v7_arch == 20) othello_v9::cpu_eval_dual_v29n(reinterpret_cast<const uint8_t*>(model.data()), tP, tO, cv, cw, cp);
+        else if (v7_arch == 21) othello_v9::cpu_eval_dual_v29p(reinterpret_cast<const uint8_t*>(model.data()), tP, tO, cv, cw, cp);
         std::printf("[CPU_CHECK] path=%s arch=%d bytes=%zu score_fast=%d eval_eg_full=%d(%.4f) cpu_v17=(%.4f,%.4f)\n",
                     model_path.c_str(), v7_arch, model.size() * 2, sf, ok_eg ? 1 : 0, eg_d, cv, cw);
         return 0;

@@ -38,6 +38,11 @@
 using namespace o29n_train;
 
 static const char* DEFAULT_REPO = ".";
+#ifdef O29P_MODE
+static const char* ARCH_TAG = "O29P-HIP";
+#else
+static const char* ARCH_TAG = "O29N-HIP";
+#endif
 
 static std::string default_sq_csv() {
     std::string r = DEFAULT_REPO;
@@ -53,7 +58,11 @@ static std::string default_sq_csv() {
          + r + "/results/v9_p2/corpus_v37_mcts32k_emp21_32_softq.bin,"
          + r + "/results/v9_p2/corpus_v37_adv800_l20_sq_colab1.bin,"
          + r + "/results/v9_p2/corpus_v37_adv800_l20_sq_colab2.bin,"
-         + r + "/results/v9_p2/corpus_v37_adv800_l20_sq_local.bin";
+         + r + "/results/v9_p2/corpus_v37_adv800_l20_sq_local.bin,"
+         + r + "/results/v9_p2/corpus_v38_mcts32k_emp25_44_softq.bin,"
+         + r + "/results/v9_p2/corpus_v38_adv800_l20_sq_colab1.bin,"
+         + r + "/results/v9_p2/corpus_v38_adv800_l20_sq_colab2.bin,"
+         + r + "/results/v9_p2/corpus_v38_adv800_l20_sq_local.bin";
 }
 
 // ============================================================================
@@ -141,8 +150,8 @@ static int run_grad_check(const std::string& golden_path, bool fp32_mode, float 
         return 1;
     }
     const int B_tot = gd.hdr.B_main + gd.hdr.B_sq + gd.hdr.B_anc;
-    std::printf("=== [O29N HIP GRAD-CHECK (%s) | %s | B=%d+%d+%d=%d | qat=%d] ===\n",
-                fp32_mode ? "FP32" : "BF16-WMMA", golden_path.c_str(),
+    std::printf("=== [%s GRAD-CHECK (%s) | %s | B=%d+%d+%d=%d | qat=%d] ===\n",
+                ARCH_TAG, fp32_mode ? "FP32" : "BF16-WMMA", golden_path.c_str(),
                 gd.hdr.B_main, gd.hdr.B_sq, gd.hdr.B_anc, B_tot, gd.hdr.qat);
 
     O29NDeviceWorkspace ws;
@@ -256,9 +265,10 @@ int main(int argc, char** argv) {
     std::string out_pt_path;
     std::string preqat_pt_path;
 
-    bool fp32_mode     = false;
-    bool from_scratch  = false;
-    int  bench_steps   = 0;
+    bool fp32_mode      = false;
+    bool from_scratch   = false;
+    bool stop_at_preqat = false;
+    int  bench_steps    = 0;
     int  epochs        = 76;
     int  qat_start     = 56;
     int  bs            = 4096;
@@ -298,6 +308,7 @@ int main(int argc, char** argv) {
         else if (a == "--export-bin" || a == "--out-bin") out_bin_path = next_s();
         else if (a == "--out-pt")         out_pt_path     = next_s();
         else if (a == "--save-preqat-pt") preqat_pt_path  = next_s();
+        else if (a == "--stop-at-preqat") stop_at_preqat  = true;
         else if (a == "--epochs")         epochs          = next_i();
         else if (a == "--qat-start")      qat_start       = next_i();
         else if (a == "--bs")             bs              = next_i();
@@ -313,6 +324,8 @@ int main(int argc, char** argv) {
         else if (a == "--scale-lr-mult")  ocfg.scale_lr_mult = next_f();
         else if (a == "--ema-decay")      ocfg.ema_decay     = next_f();
         else if (a == "--wsd-stable-frac")ocfg.wsd_stable_frac = next_f();
+        else if (a == "--pat-wd")         ocfg.pat_wd        = next_f();
+        else if (a == "--pat-delta-wd")   ocfg.pat_delta_wd  = next_f();
         else if (a == "--w2-norm-floor")  ocfg.w2_norm_floor = next_f();
         else if (a == "--pol-v9-mult")    lcfg.pol_v9_mult   = next_f();
         else if (a == "--pol-v9-qat-mult")pol_qat_mult       = next_f();
@@ -433,9 +446,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::printf("=== [O29N-HIP (%s) | ep=%d QAT>=%d bs=%d+%d+%d=%d spe=%d lr=%.2e mp2s_qat=%.2f seed=%llu] ===\n",
-                fp32_mode ? "FP32" : "BF16-WMMA", epochs, qat_start, bs, B_sq_ef, B_anc, B_tot,
-                spe, ocfg.lr, ocfg.mp2s_qat_mult, (unsigned long long)seed);
+    std::printf("=== [%s (%s) | ep=%d QAT>=%d bs=%d+%d+%d=%d spe=%d lr=%.2e mp2s_qat=%.2f pat_d_wd=%.2e seed=%llu] ===\n",
+                ARCH_TAG, fp32_mode ? "FP32" : "BF16-WMMA", epochs, qat_start, bs, B_sq_ef, B_anc, B_tot,
+                spe, ocfg.lr, ocfg.mp2s_qat_mult, ocfg.pat_delta_wd, (unsigned long long)seed);
 
     double best_sel = 1e9;
     int    best_ep  = 0;
@@ -451,14 +464,33 @@ int main(int argc, char** argv) {
         if (ep == qat_start) {
             if (!preqat_pt_path.empty()) {
                 O29N_HIP_CHK(hipMemcpy(h_EMA.data(), ws.d_EMA, TOTAL_PARAM_FLOATS * sizeof(float), hipMemcpyDeviceToHost));
-                save_o29n_ckpt(preqat_pt_path.c_str(), h_EMA.data(), h_EMA.data(), ep - 1, gstep, 1);
+                save_o29n_ckpt(preqat_pt_path.c_str(), h_EMA.data(), h_EMA.data(), ep - 1, gstep, /*has_nf4_scales=*/0);
                 std::printf("  [O29N-HIP Pre-QAT Snapshot @ ep=%d] Saved -> %s\n", ep - 1, preqat_pt_path.c_str());
             }
+            if (stop_at_preqat) {
+                if (has_va18) {
+                    O29NEvalMetrics ev = evaluate_gpu_ema(ws, eval_hb, eval_db, va18, va500,
+                                                          has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/0);
+                    double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count() / 60.0;
+                    float cur_lr = ocfg.lr * sched.lam_adam(std::max(0, gstep - 1));
+                    std::printf("  [O29N-HIP Pre-QAT Eval] ep=%2d (%.2fm, lr=%.2e)\n", ep - 1, mins, cur_lr);
+                    ev.print_line("O29N-HIP");
+                    std::fflush(stdout);
+                }
+                if (!out_pt_path.empty() && out_pt_path != preqat_pt_path) {
+                    O29N_HIP_CHK(hipMemcpy(h_EMA.data(), ws.d_EMA, TOTAL_PARAM_FLOATS * sizeof(float), hipMemcpyDeviceToHost));
+                    save_o29n_ckpt(out_pt_path.c_str(), h_EMA.data(), h_EMA.data(), ep - 1, gstep, /*has_nf4_scales=*/0);
+                    std::printf("[O29N-HIP] Saved pre-QAT checkpoint -> %s\n", out_pt_path.c_str());
+                }
+                double tot_min = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count() / 60.0;
+                std::printf("=== [O29N-HIP STOPPED AT PRE-QAT ep=%d in %.2f min] ===\n", ep - 1, tot_min);
+                return 0;
+            }
             if (need_lsq_init) {
-                hipLaunchKernelGGL(k_o29n_init_lsq_nf4_scales, dim3(10), dim3(256), 0, nullptr, ws.d_W,   4);
-                hipLaunchKernelGGL(k_o29n_init_lsq_nf4_scales, dim3(10), dim3(256), 0, nullptr, ws.d_EMA, 4);
+                hipLaunchKernelGGL(k_o29n_init_lsq_nf4_scales, dim3(N_LSQ_MATS), dim3(256), 0, nullptr, ws.d_W,   4);
+                hipLaunchKernelGGL(k_o29n_init_lsq_nf4_scales, dim3(N_LSQ_MATS), dim3(256), 0, nullptr, ws.d_EMA, 4);
                 need_lsq_init = false;
-                std::printf("  [O29N-HIP LSQ-NF4] Initialized per-row learnable scales from 4-step MSE s* at ep=%d\n", ep);
+                std::printf("  [%s LSQ-NF4] Initialized %d per-row learnable scales from 4-step MSE s* at ep=%d\n", ARCH_TAG, N_LSQ_MATS, ep);
             }
             hipLaunchKernelGGL(k_o29n_copy_ema_f0_to_w, dim3(1), dim3(32), 0, nullptr, ws.d_W, ws.d_EMA);
             freeze_f0 = 1;
@@ -489,8 +521,8 @@ int main(int argc, char** argv) {
             swa_cnt += 1;
         }
 
-        bool do_eval = has_va18 && (epochs <= 12 || ep == 1 || ep == 15 || ep == 30 || ep == 45 || ep == qat_start
-                                    || (ep >= qat_start && (ep % std::max(1, eval_every) == 0 || ep == epochs)));
+        bool do_eval = has_va18 && (epochs <= 12 || ep == 1 || ep == 15 || ep == 30 || ep == 45 || ep == qat_start || ep == epochs
+                                    || (ep >= qat_start && (ep % std::max(1, eval_every) == 0)));
         if (do_eval) {
             O29NEvalMetrics ev = evaluate_gpu_ema(ws, eval_hb, eval_db, va18, va500,
                                                   has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/do_qat);
@@ -509,8 +541,8 @@ int main(int argc, char** argv) {
             }
             double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count() / 60.0;
             float cur_lr = ocfg.lr * sched.lam_adam(std::max(0, gstep - 1));
-            std::printf("  [O29N-HIP] ep=%2d (%.2fm, lr=%.2e)%s\n", ep, mins, cur_lr, mark);
-            ev.print_line("O29N-HIP");
+            std::printf("  [%s] ep=%2d (%.2fm, lr=%.2e)%s\n", ARCH_TAG, ep, mins, cur_lr, mark);
+            ev.print_line(ARCH_TAG);
             std::fflush(stdout);
         }
     }
@@ -527,7 +559,7 @@ int main(int argc, char** argv) {
 
     // Export .o29pt and bit-exact 63,888 B O29N .bin + D4 equivariance + OLS5!
     if (!out_pt_path.empty()) {
-        save_o29n_ckpt(out_pt_path.c_str(), h_W.data(), h_EMA.data(), best_ep ? best_ep : epochs, gstep, 1);
+        save_o29n_ckpt(out_pt_path.c_str(), h_W.data(), h_EMA.data(), best_ep ? best_ep : epochs, gstep, need_lsq_init ? 0 : 1);
         std::printf("[O29N-HIP] Saved checkpoint -> %s\n", out_pt_path.c_str());
     }
     if (!out_bin_path.empty()) {

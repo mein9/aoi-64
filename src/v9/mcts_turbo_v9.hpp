@@ -100,6 +100,7 @@ struct TurboMctsConfigV5 {
     bool direct_exact_20 = false; // H9.1(c): run DIRECT EXACT solve() for emp <= 20 (budget >= 10ms)
     int prefetch_b = 0;         // H9.2 Zero-VL Speculative Cache-Prefetch target B_tot (0=off, 256/512)
     float prefetch_pmin = 0.03f; // min prior for zero-VL speculative prefetch sibling
+    int pref_chain = 0;         // V65 (#709): Zero-VL Cache-Hit Lookahead Prefetch (0=off, 1=top-2 children of nexp hits + prio-sorted sib/uncle, 2=top-3)
     int sel_threads = 0;        // H11.2: 0=mcts_threads, 1=Zero-Atomic 1T SELECT, 2/4=CCD0-pinned SELECT
     bool pin_ccd0 = false;      // H11.2: pin MCTS workers to Ryzen 7945HX3D 96MB 3D V-Cache CCD0 cores 0..7!
     bool use_d4_tta_root = false; // H7.2 8x D4-TTA Root + Ply-1 seeding (~70us/mv)
@@ -887,8 +888,9 @@ public:
         int      prep_sum_n = 0;
         PrepSum  prep_sum[512];
 
-        void init() {
-            for (int s = 0; s < MAX_PIPE_SLOTS; ++s) {
+        void init(int n_slots = 2) {
+            int ns = std::max(2, std::min(MAX_PIPE_SLOTS, n_slots));
+            for (int s = 0; s < ns; ++s) {
                 pending[s].reserve(512);
                 pending_p2[s].reserve(512);
                 slice_P[s].resize(512);
@@ -955,9 +957,10 @@ public:
         meta_tmp_.reserve(262144);
         compact_q_.reserve(262144);
         prep_buf_.resize(1024);
+        const int alloc_slots = std::max(2, std::min(MAX_PIPE_SLOTS, cfg_.pipe_slots));
         for (int t = 0; t < MAX_THREADS; ++t) par_buckets_[t].items.reserve(256);
-        for (int t = 0; t < MAX_THREADS; ++t) wbuf_[t].init();
-        for (int s = 0; s < MAX_PIPE_SLOTS; ++s) {
+        for (int t = 0; t < MAX_THREADS; ++t) wbuf_[t].init(alloc_slots);
+        for (int s = 0; s < alloc_slots; ++s) {
             slot_P_[s].resize(4096);
             slot_O_[s].resize(4096);
             slot_bucket_[s].resize(4096, 0u);
@@ -2835,7 +2838,8 @@ public:
             finish_hetero_override(); finish_midab_fuse(); stats.elapsed_ms = elapsed_since_ms(t0); return stats;
         }
 
-        auto t_last_wait = std::chrono::steady_clock::now();
+        auto t_sub = std::chrono::steady_clock::now();
+        auto t_last_wait = t_sub;
         if (use_dual) submit_gpu_dual(gpu, 0, slot_B0[0], slot_B1[0]);
         else          submit_gpu(gpu, 0, slot_B0[0]);
         if (use_lq && slot_B0[0] > 0) {
@@ -2843,6 +2847,7 @@ public:
         }
         stats.gpu_batches++;
         q_head = 0; q_tail = 1 % max_k; q_in_flight = 1;
+        int cur_k2 = 0, B0_cur_k2 = slot_B0[0], B1_cur_k2 = slot_B1[0];
 
         // V9/V24 Dynamic Clock State (Runaway Early-Stop + Bimodal Fork Boost) + Pillar B Root Seq Halving
         bool panic_extended = false;
@@ -3058,7 +3063,188 @@ public:
             }
             bool easy_done = (!h_done && (stats.gpu_batches & 7) == 0) ? check_easy_stop() : false;
 
-            // V61 Track C: Fill K-slot GPU ring buffer up to want_k (auto-gates K=2 until root.visits >= pipe_min_v!)
+            // V63 Fast Path: When max_k == 2, execute the exact zero-overhead v60 double-buffer path
+            // (cur ^= 1, exact v60 submit-before-wait cadence, zero % max_k / ring-buffer overhead!).
+            if (max_k == 2) {
+                int nxt = cur_k2 ^ 1;
+                int B0_nxt = 0, B1_nxt = 0;
+                if (!h_done && !easy_done && remaining_ms(deadline) > est_batch_ms_ * 1.25) {
+                    bool dual_kicked = false;
+                    if (use_dual && peer_tree_->nodes_size_ < peer_tree_->arena_cap_ - 16384) {
+                        dual_kick(DualCmd::COLLECT, nxt, target_B, active_t);
+                        dual_kicked = true;
+                    }
+                    if (nodes_size_ < arena_cap_ - 16384) {
+                        B0_nxt = parallel_collect_batch(nxt, target_B, active_t, stats);
+                    }
+                    if (dual_kicked) {
+                        dual_wait();
+                        B1_nxt = dual_res_B_;
+                    }
+                }
+
+                // Pillar B+: T_wait-hidden periodic SMAB feedback into plies 1..3 mm_val (0 us wall-clock, 0 races!)
+                if (cfg_.smab_feed > 0 && cfg_.smab_depth > 0 &&
+                    (stats.gpu_batches % cfg_.smab_feed) == 0 && hot_[root_idx_].visits >= cfg_.smab_vmin * 2) {
+                    refresh_smab_top3(root_idx_, 0, 3, cfg_.smab_depth, cfg_.smab_vmin);
+                }
+                if (activate_ccd1) drain_ccd1_exact_results(stats);
+                if (run_hetero_here && cfg_.hetero_tt_fb && !h_done && (stats.gpu_batches & 15) == 0) {
+                    const HotNode& rr = hot_[root_idx_];
+                    if ((rr.flags & F_EXPANDED) && rr.first_child >= 0 && rr.num_children > 1 && rr.num_children <= 64) {
+                        uint64_t all_m = (rr.num_children == 64) ? ~0ULL : ((1ULL << rr.num_children) - 1ULL);
+                        int ch_hi[64];
+                        bool ch_has[64] = {false};
+                        int best_my_lo = -64;
+                        uint64_t rP = boards_[root_idx_].P, rO = boards_[root_idx_].O;
+                        for (int i = 0; i < (int)rr.num_children; ++i) {
+                            int32_t cidx = rr.first_child + i;
+                            int sq = meta_[cidx].move;
+                            ch_hi[i] = 64;
+                            if (sq < 0 || sq >= 64) continue;
+                            uint64_t cP, cO;
+                            compute_child_board_ro(cidx, rP, rO, cP, cO);
+                            int olo = -64, ohi = 64, obm = -1;
+                            if (try_probe_tt_bounds(*ccd1_solver_, cP, cO, 3, olo, ohi, obm)) {
+                                int my_lo = -ohi, my_hi = -olo;
+                                ch_hi[i] = my_hi; ch_has[i] = true;
+                                if (my_lo > best_my_lo) best_my_lo = my_lo;
+                            }
+                        }
+                        if (best_my_lo > -64) {
+                            uint64_t loss_m = 0ULL;
+                            for (int i = 0; i < (int)rr.num_children; ++i) {
+                                if (ch_has[i] && ch_hi[i] < best_my_lo) loss_m |= (1ULL << i);
+                            }
+                            if (loss_m != 0ULL) {
+                                uint64_t surv = all_m & ~loss_m;
+                                if (surv != 0ULL) {
+                                    uint64_t cur_m = root_active_mask_ & all_m;
+                                    uint64_t next_m = cur_m & surv;
+                                    if (next_m == 0ULL) {
+                                        root_active_mask_ = surv;
+                                    } else if (next_m != cur_m) {
+                                        stats.hetero_tt_pruned += popcnt64(cur_m & ~next_m);
+                                        root_active_mask_ = next_m;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Exact v60 overlap: submit_gpu(nxt) on streams_[nxt] right BEFORE gpu.wait_batch(cur_k2)!
+                h_done = hetero_exact_done.load(std::memory_order_acquire);
+                if (!h_done && !easy_done && remaining_ms(deadline) <= est_batch_ms_ * 1.25) maybe_panic_extend();
+                bool submitted_next = false;
+                auto t_sub_next = t_sub;
+                if (!h_done && !easy_done && (B0_nxt + B1_nxt) > 0 && remaining_ms(deadline) > est_batch_ms_ * 1.12) {
+                    auto ts0 = std::chrono::steady_clock::now();
+                    t_sub_next = ts0;
+                    if (use_dual) submit_gpu_dual(gpu, nxt, B0_nxt, B1_nxt);
+                    else          submit_gpu(gpu, nxt, B0_nxt);
+                    stats.gpu_sub_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+                    stats.gpu_batches++;
+                    submitted_next = true;
+                } else if ((B0_nxt + B1_nxt) > 0) {
+                    bool dual_cancel = (use_dual && B1_nxt > 0);
+                    if (dual_cancel) dual_kick(DualCmd::CANCEL, nxt, 0, active_t);
+                    if (B0_nxt > 0) cancel_batch(nxt);
+                    if (dual_cancel) dual_wait();
+                }
+
+                auto tw0 = std::chrono::steady_clock::now();
+                gpu.wait_batch(cur_k2);
+                stats.gpu_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tw0).count();
+                double dt = elapsed_since_ms(t_sub);
+                est_batch_ms_ = std::max(0.04, std::min(0.45, 0.72 * est_batch_ms_ + 0.28 * dt));
+                if (submitted_next) t_sub = t_sub_next;
+
+                int lq_cur_B = 0;
+                if (use_lq && B0_cur_k2 > 0) {
+                    lq_pool_->wait_batch();
+                    lq_cur_B = lq_pool_->batch_size();
+                    if (lq_cur_B > 0) {
+                        std::memcpy(lq_cur_buf_, lq_pool_->results(), (size_t)lq_cur_B * sizeof(LeafQuiesceResult));
+                    }
+                }
+                if (use_lq && submitted_next && B0_nxt > 0) {
+                    lq_pool_->submit_batch(slot_P_[nxt].data(), slot_O_[nxt].data(), B0_nxt, cfg_.lq_thresh);
+                }
+
+                const float* v0 = gpu.host_values_ptr(cur_k2);
+                const float* w0 = gpu.host_wins_ptr(cur_k2);
+                const float* p0 = gpu.host_policies_ptr(cur_k2);
+                XCacheSlice xc_for_t0{};
+                dual_xc_ = XCacheSlice{};
+                if (use_dual && cfg_.dual_xcache) {
+                    if (B1_cur_k2 > 0) {
+                        xc_for_t0 = {peer_tree_->slot_P_[cur_k2].data(), peer_tree_->slot_O_[cur_k2].data(),
+                                     peer_tree_->slot_sym_[cur_k2].data(), v0 + B0_cur_k2, w0 + B0_cur_k2,
+                                     p0 + (size_t)B0_cur_k2 * 64, B1_cur_k2};
+                    }
+                    if (B0_cur_k2 > 0) {
+                        dual_xc_ = {slot_P_[cur_k2].data(), slot_O_[cur_k2].data(),
+                                    slot_sym_[cur_k2].data(), v0, w0, p0, B0_cur_k2};
+                    }
+                }
+                bool dual_fin = (use_dual && B1_cur_k2 > 0);
+                if (dual_fin) {
+                    dual_vals_ = v0 + B0_cur_k2;
+                    dual_wins_ = w0 + B0_cur_k2;
+                    dual_pols_ = p0 + (size_t)B0_cur_k2 * 64;
+                    dual_kick(DualCmd::FINISH, cur_k2, 0, active_t);
+                }
+                if (B0_cur_k2 > 0) {
+                    parallel_finish_batch(cur_k2, active_t, v0, w0, p0, stats, &xc_for_t0,
+                                          (lq_cur_B > 0) ? lq_cur_buf_ : nullptr, lq_cur_B);
+                }
+                if (dual_fin) dual_wait();
+
+                if (submitted_next) {
+                    cur_k2 = nxt; B0_cur_k2 = B0_nxt; B1_cur_k2 = B1_nxt;
+                    continue;
+                }
+                if (easy_done || h_done) break;
+                bool got_next = false;
+                while (!hetero_exact_done.load(std::memory_order_acquire) &&
+                       remaining_ms(deadline) > est_batch_ms_ * 1.20 &&
+                       (nodes_size_ < arena_cap_ - 16384 || (use_dual && peer_tree_->nodes_size_ < peer_tree_->arena_cap_ - 16384))) {
+                    uint64_t n_before = stats.nodes + (use_dual ? dual_stats_.nodes : 0);
+                    B0_nxt = 0; B1_nxt = 0;
+                    bool dual_kicked = false;
+                    if (use_dual && peer_tree_->nodes_size_ < peer_tree_->arena_cap_ - 16384) {
+                        dual_kick(DualCmd::COLLECT, nxt, target_B, active_t);
+                        dual_kicked = true;
+                    }
+                    if (nodes_size_ < arena_cap_ - 16384) {
+                        B0_nxt = parallel_collect_batch(nxt, target_B, active_t, stats);
+                    }
+                    if (dual_kicked) {
+                        dual_wait();
+                        B1_nxt = dual_res_B_;
+                    }
+                    if (B0_nxt + B1_nxt > 0) {
+                        auto ts0 = std::chrono::steady_clock::now();
+                        t_sub = ts0;
+                        if (use_dual) submit_gpu_dual(gpu, nxt, B0_nxt, B1_nxt);
+                        else          submit_gpu(gpu, nxt, B0_nxt);
+                        stats.gpu_sub_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+                        if (use_lq && B0_nxt > 0) {
+                            lq_pool_->submit_batch(slot_P_[nxt].data(), slot_O_[nxt].data(), B0_nxt, cfg_.lq_thresh);
+                        }
+                        stats.gpu_batches++;
+                        cur_k2 = nxt; B0_cur_k2 = B0_nxt; B1_cur_k2 = B1_nxt;
+                        got_next = true;
+                        break;
+                    }
+                    if (!(cfg_.h25_clock || cfg_.fix_arena) || (stats.nodes + (use_dual ? dual_stats_.nodes : 0)) <= n_before) break;
+                }
+                if (got_next) continue;
+                break;
+            }
+
+            // V61 Track C (K=3..4): Fill K-slot GPU ring buffer up to want_k (auto-gates K=2 until root.visits >= pipe_min_v!)
             const int32_t rvis_pipe = (root_idx_ >= 0) ? hot_[root_idx_].visits : 0;
             const int want_k = (rvis_pipe >= cfg_.pipe_min_v) ? max_k : 2;
             while (q_in_flight < want_k && !h_done && !easy_done &&
@@ -5281,38 +5467,160 @@ private:
 
         auto w_scan_pref_siblings = [&](int32_t cur_leaf) {
             if (pref_quota <= 0 || (int)W.pref_P.size() >= pref_quota || cur_leaf == root_idx_) return;
+            auto scan_parent = [&](int32_t par_idx, int32_t skip_idx, int max_add) -> int {
+                if (par_idx < 0 || max_add <= 0 || (int)W.pref_P.size() >= pref_quota) return 0;
+                const HotNode& par = hdata[par_idx];
+                if (!(par.flags & F_EXPANDED) || par.first_child < 0) return 0;
+                uint64_t parP = boards_[par_idx].P, parO = boards_[par_idx].O;
+                int32_t fc = par.first_child;
+                int nc = (int)par.num_children;
+                const HotNode* chs = hdata + fc;
+                int rem_q = std::min(max_add, pref_quota - (int)W.pref_P.size());
+                uint64_t cP[32], cO[32], cH[32];
+                int n_cand = 0;
+                if (cfg_.pref_chain > 0) {
+                    // V65: Pick highest-prior unvisited siblings first (avoid low-prior 0.03 noise!)
+                    int top_i[16]; float top_p[16]; int nt = 0;
+                    int want_t = std::min(16, rem_q + 4);
+                    for (int i = 0; i < nc; ++i) {
+                        int32_t sidx = fc + i;
+                        if (sidx == skip_idx) continue;
+                        const HotNode& sh = chs[i];
+                        if ((sh.flags & (F_EXPANDED | F_TERMINAL | F_EXACT_VAL)) || sh.visits != 0) continue;
+                        if (sh.prior < cfg_.prefetch_pmin) continue;
+                        if (__atomic_load_n(&q_data[sidx], __ATOMIC_RELAXED) != 0u) continue;
+                        float pr = sh.prior;
+                        int pos = nt;
+                        if (nt < want_t) nt++;
+                        else if (pr <= top_p[nt - 1]) continue;
+                        else pos = nt - 1;
+                        while (pos > 0 && pr > top_p[pos - 1]) {
+                            top_p[pos] = top_p[pos - 1];
+                            top_i[pos] = top_i[pos - 1];
+                            pos--;
+                        }
+                        top_p[pos] = pr; top_i[pos] = i;
+                    }
+                    for (int k = 0; k < nt && n_cand < 32; ++k) {
+                        uint64_t sP, sO;
+                        compute_child_board_ro(fc + top_i[k], parP, parO, sP, sO);
+                        uint64_t shash = hash_pos_tb(sP, sO);
+                        if (!w_pref_dedup_h(shash, sP, sO)) continue;
+                        cache_.prefetch_hash(shash);
+                        cP[n_cand] = sP; cO[n_cand] = sO; cH[n_cand] = shash;
+                        n_cand++;
+                    }
+                } else {
+                    for (int i = 0; i < nc && n_cand < 32; ++i) {
+                        int32_t sidx = fc + i;
+                        if (sidx == skip_idx) continue;
+                        const HotNode& sh = chs[i];
+                        if ((sh.flags & (F_EXPANDED | F_TERMINAL | F_EXACT_VAL)) || sh.visits != 0) continue;
+                        if (sh.prior < cfg_.prefetch_pmin) continue;
+                        if (__atomic_load_n(&q_data[sidx], __ATOMIC_RELAXED) != 0u) continue;
+                        uint64_t sP, sO;
+                        compute_child_board_ro(sidx, parP, parO, sP, sO);
+                        uint64_t shash = hash_pos_tb(sP, sO);
+                        if (!w_pref_dedup_h(shash, sP, sO)) continue;
+                        cache_.prefetch_hash(shash);
+                        cP[n_cand] = sP; cO[n_cand] = sO; cH[n_cand] = shash;
+                        n_cand++;
+                        if (n_cand >= rem_q + 4) break;
+                    }
+                }
+                int added = 0;
+                for (int k = 0; k < n_cand && added < rem_q && (int)W.pref_P.size() < pref_quota; ++k) {
+                    if (cache_.probe_ptr_hash(cH[k], cP[k], cO[k]) != nullptr) continue;
+                    W.pref_P.push_back(cP[k]);
+                    W.pref_O.push_back(cO[k]);
+                    W.pref_H.push_back(cH[k]);
+                    added++;
+                }
+                return added;
+            };
             int32_t par_idx = hdata[cur_leaf].parent;
-            if (par_idx < 0) return;
-            const HotNode& par = hdata[par_idx];
-            if (!(par.flags & F_EXPANDED) || par.first_child < 0) return;
-            uint64_t parP = boards_[par_idx].P, parO = boards_[par_idx].O;
-            int32_t fc = par.first_child;
-            int nc = (int)par.num_children;
-            const HotNode* chs = hdata + fc;
-            uint64_t cP[32], cO[32], cH[32];
-            int n_cand = 0;
-            int rem_q = pref_quota - (int)W.pref_P.size();
-            for (int i = 0; i < nc && n_cand < 32; ++i) {
-                int32_t sidx = fc + i;
-                if (sidx == cur_leaf) continue;
-                const HotNode& sh = chs[i];
-                if ((sh.flags & (F_EXPANDED | F_TERMINAL | F_EXACT_VAL)) || sh.visits != 0) continue;
-                if (sh.prior < cfg_.prefetch_pmin) continue;
-                if (__atomic_load_n(&q_data[sidx], __ATOMIC_RELAXED) != 0u) continue;
-                uint64_t sP, sO;
-                compute_child_board_ro(sidx, parP, parO, sP, sO);
-                uint64_t shash = hash_pos_tb(sP, sO);
-                if (!w_pref_dedup_h(shash, sP, sO)) continue;
-                cache_.prefetch_hash(shash);
-                cP[n_cand] = sP; cO[n_cand] = sO; cH[n_cand] = shash;
-                n_cand++;
-                if (n_cand >= rem_q + 4) break;
+            int added = scan_parent(par_idx, cur_leaf, pref_quota);
+            if (cfg_.pref_chain > 0 && added < 2 && par_idx >= 0 && par_idx != root_idx_ && (int)W.pref_P.size() < pref_quota) {
+                scan_parent(hdata[par_idx].parent, par_idx, 2);
             }
-            for (int k = 0; k < n_cand && (int)W.pref_P.size() < pref_quota; ++k) {
-                if (cache_.probe_ptr_hash(cH[k], cP[k], cO[k]) != nullptr) continue;
-                W.pref_P.push_back(cP[k]);
-                W.pref_O.push_back(cO[k]);
-                W.pref_H.push_back(cH[k]);
+        };
+
+        // V65 (#709): Zero-VL Cache-Hit Lookahead Prefetch — when a cache hit is about to expand,
+        // immediately prefetch its top-K highest-prior uncached children (100% L1-hot in ce->prob_q[]!)
+        auto w_scan_pref_cache_children = [&](uint64_t lP, uint64_t lO, const TurboEvalCacheV5::Entry* ce) {
+            if (cfg_.pref_chain <= 0 || pref_quota <= 0 || (int)W.pref_P.size() >= pref_quota) return;
+            int nm = (int)ce->n_moves;
+            if (nm <= 0 || nm > 32 || ce->moves == 0ULL) return;
+            int top_k = std::min((cfg_.pref_chain >= 2) ? 3 : 2, nm);
+            uint32_t min_q = (uint32_t)((ce->sum_q * 5u + 99u) / 100u); // prior >= 0.05
+            int top_sq[4] = {-1, -1, -1, -1};
+            uint32_t top_q[4] = {0, 0, 0, 0};
+            int nt = 0;
+            uint64_t mv = ce->moves;
+            for (int i = 0; i < nm && mv; ++i) {
+                int sq = ctz64(mv); mv &= mv - 1;
+                uint32_t q = (uint32_t)ce->prob_q[i];
+                if (q < min_q) continue;
+                int pos = nt;
+                if (nt < top_k) nt++;
+                else if (q <= top_q[nt - 1]) continue;
+                else pos = nt - 1;
+                while (pos > 0 && q > top_q[pos - 1]) {
+                    top_q[pos] = top_q[pos - 1];
+                    top_sq[pos] = top_sq[pos - 1];
+                    pos--;
+                }
+                top_q[pos] = q; top_sq[pos] = sq;
+            }
+            uint64_t cP[4], cO[4], cH[4];
+            int nc = 0;
+            for (int k = 0; k < nt; ++k) {
+                uint64_t fl = calc_flip_v9(lP, lO, top_sq[k]);
+                uint64_t nP = lO ^ fl;
+                uint64_t nO = lP | fl | (1ULL << top_sq[k]);
+                if (othello_v6::legal_moves_v6(nP, nO) == 0ULL) {
+                    if (othello_v6::legal_moves_v6(nO, nP) == 0ULL) continue; // skip terminal
+                    std::swap(nP, nO);
+                }
+                uint64_t h = hash_pos_tb(nP, nO);
+                if (!w_pref_dedup_h(h, nP, nO)) continue;
+                cache_.prefetch_hash(h);
+                cP[nc] = nP; cO[nc] = nO; cH[nc] = h;
+                nc++;
+            }
+            for (int k = 0; k < nc && (int)W.pref_P.size() < pref_quota; ++k) {
+                const auto* ce2 = cache_.probe_ptr_hash(cH[k], cP[k], cO[k]);
+                if (ce2 == nullptr) {
+                    W.pref_P.push_back(cP[k]);
+                    W.pref_O.push_back(cO[k]);
+                    W.pref_H.push_back(cH[k]);
+                } else if (cfg_.pref_chain >= 3 && ce2->n_moves > 0 && ce2->n_moves <= 32 && ce2->moves != 0ULL) {
+                    // V65 2-Ply PV Cascade: child is ALREADY cached -> prefetch its top-1/2 uncached grandchildren!
+                    int best_sq = -1; uint32_t best_q = 0;
+                    int best2_sq = -1; uint32_t best2_q = 0;
+                    uint32_t min_q2 = (uint32_t)((ce2->sum_q * 8u + 99u) / 100u);
+                    uint64_t mv2 = ce2->moves;
+                    for (int j = 0; j < (int)ce2->n_moves && mv2; ++j) {
+                        int sq2 = ctz64(mv2); mv2 &= mv2 - 1;
+                        uint32_t q2 = (uint32_t)ce2->prob_q[j];
+                        if (q2 < min_q2) continue;
+                        if (q2 > best_q) { best2_q = best_q; best2_sq = best_sq; best_q = q2; best_sq = sq2; }
+                        else if (q2 > best2_q) { best2_q = q2; best2_sq = sq2; }
+                    }
+                    int gsqs[2] = {best_sq, best2_sq};
+                    for (int g = 0; g < 2 && gsqs[g] >= 0 && (int)W.pref_P.size() < pref_quota; ++g) {
+                        uint64_t fl2 = calc_flip_v9(cP[k], cO[k], gsqs[g]);
+                        uint64_t gP = cO[k] ^ fl2, gO = cP[k] | fl2 | (1ULL << gsqs[g]);
+                        if (othello_v6::legal_moves_v6(gP, gO) == 0ULL) {
+                            if (othello_v6::legal_moves_v6(gO, gP) == 0ULL) continue;
+                            std::swap(gP, gO);
+                        }
+                        uint64_t gh = hash_pos_tb(gP, gO);
+                        if (!w_pref_dedup_h(gh, gP, gO)) continue;
+                        if (cache_.probe_ptr_hash(gh, gP, gO) != nullptr) continue;
+                        W.pref_P.push_back(gP); W.pref_O.push_back(gO); W.pref_H.push_back(gh);
+                    }
+                }
             }
         };
 
@@ -5446,6 +5754,10 @@ private:
                 uint8_t isex = (lfl & F_EXACT_VAL) ? 1u : 0u;
                 W.cache_hits.push_back({cur, ce, p2_anc, nexp, isex});
                 consec_dups = 0;
+                if (cfg_.pref_chain > 0 && pref_quota > 0 && (int)W.pref_P.size() < pref_quota) {
+                    if (nexp) w_scan_pref_cache_children(lP, lO, ce);
+                    if ((int)W.pref_P.size() < pref_quota) w_scan_pref_siblings(cur);
+                }
             } else {
                 consec_dups = 0;
                 int bi = (int)pend.size();
@@ -5697,6 +6009,70 @@ private:
             }
         };
 
+        auto w_scan_pref_cache_children = [&](uint64_t lP, uint64_t lO, const TurboEvalCacheV5::Entry* ce) {
+            if (cfg_.pref_chain <= 0 || pref_quota <= 0 || (int)W.pref_P.size() >= pref_quota) return;
+            int nm = (int)ce->n_moves;
+            if (nm <= 0 || nm > 32 || ce->moves == 0ULL) return;
+            int top_k = std::min((cfg_.pref_chain >= 2) ? 3 : 2, nm);
+            uint32_t min_q = (uint32_t)((ce->sum_q * 5u + 99u) / 100u);
+            int top_sq[4] = {-1, -1, -1, -1};
+            uint32_t top_q[4] = {0, 0, 0, 0};
+            int nt = 0;
+            uint64_t mv = ce->moves;
+            for (int i = 0; i < nm && mv; ++i) {
+                int sq = ctz64(mv); mv &= mv - 1;
+                uint32_t q = (uint32_t)ce->prob_q[i];
+                if (q < min_q) continue;
+                int pos = nt;
+                if (nt < top_k) nt++;
+                else if (q <= top_q[nt - 1]) continue;
+                else pos = nt - 1;
+                while (pos > 0 && q > top_q[pos - 1]) {
+                    top_q[pos] = top_q[pos - 1]; top_sq[pos] = top_sq[pos - 1]; pos--;
+                }
+                top_q[pos] = q; top_sq[pos] = sq;
+            }
+            for (int k = 0; k < nt && (int)W.pref_P.size() < pref_quota; ++k) {
+                uint64_t fl = calc_flip_v9(lP, lO, top_sq[k]);
+                uint64_t nP = lO ^ fl, nO = lP | fl | (1ULL << top_sq[k]);
+                if (othello_v6::legal_moves_v6(nP, nO) == 0ULL) {
+                    if (othello_v6::legal_moves_v6(nO, nP) == 0ULL) continue;
+                    std::swap(nP, nO);
+                }
+                uint64_t h = hash_pos_tb(nP, nO);
+                if (!w_pref_dedup_h(h, nP, nO)) continue;
+                const auto* ce2 = cache_.probe_ptr_hash(h, nP, nO);
+                if (ce2 == nullptr) {
+                    W.pref_P.push_back(nP); W.pref_O.push_back(nO); W.pref_H.push_back(h);
+                } else if (cfg_.pref_chain >= 3 && ce2->n_moves > 0 && ce2->n_moves <= 32 && ce2->moves != 0ULL) {
+                    int best_sq = -1; uint32_t best_q = 0;
+                    int best2_sq = -1; uint32_t best2_q = 0;
+                    uint32_t min_q2 = (uint32_t)((ce2->sum_q * 8u + 99u) / 100u);
+                    uint64_t mv2 = ce2->moves;
+                    for (int j = 0; j < (int)ce2->n_moves && mv2; ++j) {
+                        int sq2 = ctz64(mv2); mv2 &= mv2 - 1;
+                        uint32_t q2 = (uint32_t)ce2->prob_q[j];
+                        if (q2 < min_q2) continue;
+                        if (q2 > best_q) { best2_q = best_q; best2_sq = best_sq; best_q = q2; best_sq = sq2; }
+                        else if (q2 > best2_q) { best2_q = q2; best2_sq = sq2; }
+                    }
+                    int gsqs[2] = {best_sq, best2_sq};
+                    for (int g = 0; g < 2 && gsqs[g] >= 0 && (int)W.pref_P.size() < pref_quota; ++g) {
+                        uint64_t fl2 = calc_flip_v9(nP, nO, gsqs[g]);
+                        uint64_t gP = nO ^ fl2, gO = nP | fl2 | (1ULL << gsqs[g]);
+                        if (othello_v6::legal_moves_v6(gP, gO) == 0ULL) {
+                            if (othello_v6::legal_moves_v6(gO, gP) == 0ULL) continue;
+                            std::swap(gP, gO);
+                        }
+                        uint64_t gh = hash_pos_tb(gP, gO);
+                        if (!w_pref_dedup_h(gh, gP, gO)) continue;
+                        if (cache_.probe_ptr_hash(gh, gP, gO) != nullptr) continue;
+                        W.pref_P.push_back(gP); W.pref_O.push_back(gO); W.pref_H.push_back(gh);
+                    }
+                }
+            }
+        };
+
         float cpuct_t = std::max(0.9f, cfg_.c_puct);
         int max_att = target_B * 4;
         int consec_dups = 0;
@@ -5767,6 +6143,10 @@ private:
                 uint8_t isex = (lfl & F_EXACT_VAL) ? 1u : 0u;
                 W.cache_hits.push_back({cur, ce, p2_anc, nexp, isex});
                 consec_dups = 0;
+                if (cfg_.pref_chain > 0 && pref_quota > 0 && (int)W.pref_P.size() < pref_quota) {
+                    if (nexp) w_scan_pref_cache_children(lP, lO, ce);
+                    if ((int)W.pref_P.size() < pref_quota) w_scan_pref_siblings(cur);
+                }
             } else {
                 consec_dups = 0;
                 int bi = (int)pend.size();
@@ -5791,11 +6171,12 @@ private:
         sl_leaves.clear();
         sl_p2.clear();
         // Reset per-thread prefetch staging ONCE per batch (preserving Pass-0 sibling prefetches across Pass-1!)
+        const int est_real_cap = (cfg_.pref_chain > 0) ? (target_B / 2) : target_B;
         for (int t = 0; t < sel_t; ++t) {
             wbuf_[t].pref_P.clear();
             wbuf_[t].pref_O.clear();
             wbuf_[t].pref_H.clear();
-            if (pref_cap > target_B) {
+            if (pref_cap > est_real_cap) {
                 wbuf_[t].pref_gen++;
                 if (wbuf_[t].pref_gen == 0) {
                     std::memset(wbuf_[t].pref_dgen, 0, sizeof(wbuf_[t].pref_dgen));
@@ -5822,13 +6203,15 @@ private:
             sel_term_got_.store(0, std::memory_order_relaxed);
             auto tp_s0 = std::chrono::steady_clock::now();
             if (sel_t <= 1) {
-                int pref_q = (pref_cap > target_B) ? (pref_cap - target_B + 16) : 0;
+                int est_real = (cfg_.pref_chain > 0) ? (target_B / 2) : target_B;
+                int pref_q = (pref_cap > est_real) ? (pref_cap - est_real + 16) : 0;
                 select_single_thread(slot, rem_target, pref_q);
                 sel_t = 1;
             } else {
                 int per_t = (rem_target + sel_t - 1) / sel_t;
-                int slack = (sel_t >= 4) ? 5 : 10;
-                int per_t_pref = (pref_cap > target_B) ? (((pref_cap - target_B + sel_t - 1) / sel_t) + slack) : 0;
+                int est_real = (cfg_.pref_chain > 0) ? (target_B / 2) : target_B;
+                int slack = (cfg_.pref_chain > 0) ? 8 : ((sel_t >= 4) ? 5 : 10);
+                int per_t_pref = (pref_cap > est_real) ? (((pref_cap - est_real + sel_t - 1) / sel_t) + slack) : 0;
                 ParallelTask tk;
                 tk.kind = JobKind::SELECT; tk.active_t = sel_t; tk.slot = slot; tk.per_t = per_t; tk.per_t_pref = per_t_pref;
                 dispatch_parallel(tk);
@@ -6090,17 +6473,38 @@ private:
             };
             for (int i = 0; i < total; ++i) dedup_insert_h((uint64_t)slot_bucket_[slot][i], slot_P_[slot][i], slot_O_[slot][i]);
 
-            for (int t = 0; t < sel_t && b_tot < pref_cap; ++t) {
-                const auto& pP = wbuf_[t].pref_P;
-                const auto& pO = wbuf_[t].pref_O;
-                const auto& pH = wbuf_[t].pref_H;
-                int mcnt = (int)pP.size();
-                for (int k = 0; k < mcnt && b_tot < pref_cap; ++k) {
-                    if (dedup_insert_h(pH[k], pP[k], pO[k])) {
-                        slot_P_[slot][b_tot] = pP[k];
-                        slot_O_[slot][b_tot] = pO[k];
-                        slot_bucket_[slot][b_tot] = (uint32_t)(pH[k] & cmask);
-                        b_tot++;
+            if (cfg_.pref_chain > 0 && sel_t > 1) {
+                // V65 (#709): Round-robin merge across threads so every thread's earliest (highest-PUCT PV)
+                // lookahead prefetches enter the GPU batch before any thread's late tail prefetches!
+                int max_k = 0;
+                for (int t = 0; t < sel_t; ++t) max_k = std::max(max_k, (int)wbuf_[t].pref_P.size());
+                for (int k = 0; k < max_k && b_tot < pref_cap; ++k) {
+                    for (int t = 0; t < sel_t && b_tot < pref_cap; ++t) {
+                        const auto& pP = wbuf_[t].pref_P;
+                        if (k >= (int)pP.size()) continue;
+                        uint64_t h = wbuf_[t].pref_H[k];
+                        uint64_t bp = pP[k], bo = wbuf_[t].pref_O[k];
+                        if (dedup_insert_h(h, bp, bo)) {
+                            slot_P_[slot][b_tot] = bp;
+                            slot_O_[slot][b_tot] = bo;
+                            slot_bucket_[slot][b_tot] = (uint32_t)(h & cmask);
+                            b_tot++;
+                        }
+                    }
+                }
+            } else {
+                for (int t = 0; t < sel_t && b_tot < pref_cap; ++t) {
+                    const auto& pP = wbuf_[t].pref_P;
+                    const auto& pO = wbuf_[t].pref_O;
+                    const auto& pH = wbuf_[t].pref_H;
+                    int mcnt = (int)pP.size();
+                    for (int k = 0; k < mcnt && b_tot < pref_cap; ++k) {
+                        if (dedup_insert_h(pH[k], pP[k], pO[k])) {
+                            slot_P_[slot][b_tot] = pP[k];
+                            slot_O_[slot][b_tot] = pO[k];
+                            slot_bucket_[slot][b_tot] = (uint32_t)(pH[k] & cmask);
+                            b_tot++;
+                        }
                     }
                 }
             }

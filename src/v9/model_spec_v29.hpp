@@ -29,6 +29,7 @@ namespace othello_v9 {
 static constexpr uint32_t MAGIC_AOI64_V29B = 0x4239324Fu; // "O29B" (C=48, PW=96, 6B, SE6, INT4 PW, 59,280 B)
 static constexpr uint32_t MAGIC_AOI64_V29C = 0x4339324Fu; // "O29C" (C=48, PW=96, 6B, SE6, B0..4 INT4 + B5 INT8, 63,888 B)
 static constexpr uint32_t MAGIC_AOI64_V29N = 0x4E39324Fu; // "O29N" (C=48, PW=96, 6B, SE6, B0..4 QLoRA NF4 + B5 INT8, 63,888 B)
+static constexpr uint32_t MAGIC_AOI64_V29P = 0x5039324Fu; // "O29P" (O29P+: Base-INT8 + C24/D7 NF4-Delta + PAT-FiLM + LeanSc++ w/ Q8_ROW val_w2/se_w1 & Q8_1D pol_w1, 64,288 B)
 static constexpr uint16_t VER_AOI64_V29    = 29;
 
 // Exact IEEE-754 FP16 values of Dettmers/HexODE QLoRA NF4 16-level codebook
@@ -104,10 +105,11 @@ inline void v29_pack8_nf4_seq(const uint8_t u8[8], uint8_t out4[4]) {
     }
 }
 
-template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 struct Aoi64V29LayoutT {
     static constexpr bool HAS_LAST_BLK_Q8 = LAST_BLK_Q8;
     static constexpr bool HAS_NF4         = USE_NF4;
+    static constexpr bool HAS_P2          = USE_P2;
     static constexpr int C          = 48;
     static constexpr int CK         = 3;   // 48 / 16
     static constexpr int PW_H       = 96;
@@ -133,86 +135,115 @@ struct Aoi64V29LayoutT {
     static constexpr int PW1_STRIDE = C / 2;       // 24 B (INT4, div by 8 & 4)
     static constexpr int PW2_STRIDE = PW_H / 2;    // 48 B (INT4, div by 8 & 4)
 
-    static constexpr uint32_t MAGIC = USE_NF4 ? MAGIC_AOI64_V29N : (LAST_BLK_Q8 ? MAGIC_AOI64_V29C : MAGIC_AOI64_V29B);
+    static constexpr uint32_t MAGIC = USE_P2 ? MAGIC_AOI64_V29P
+                                    : (USE_NF4 ? MAGIC_AOI64_V29N : (LAST_BLK_Q8 ? MAGIC_AOI64_V29C : MAGIC_AOI64_V29B));
 
     // ------------------------------------------------------------------------
-    // Per-Output-Row / Per-Family FP16 Scale Indices (exact 1:1 with screen_v29_int4.py!)
+    // Per-Output-Row / Per-Family FP16 Scale Indices
+    // (O29B/C/N: 1,793 scales | O29P+ LeanSc++ + P2: 1,029 scales, exact 1:1 with #714/#715!)
     // ------------------------------------------------------------------------
-    static constexpr int SC_PAT_C24     = 0;                                // 1
-    static constexpr int SC_PAT_EDGE    = SC_PAT_C24     + N_PAT_PH;        // 1
-    static constexpr int SC_PAT_ROW2    = SC_PAT_EDGE    + N_PAT_PH;        // 1
-    static constexpr int SC_PAT_D8      = SC_PAT_ROW2    + N_PAT_PH;        // 1
-    static constexpr int SC_PAT_D7      = SC_PAT_D8      + N_PAT_PH;        // 1
+    static constexpr int SC_PAT_C24       = 0;                                // 1
+    static constexpr int SC_PAT_EDGE      = SC_PAT_C24       + N_PAT_PH;      // 1
+    static constexpr int SC_PAT_ROW2      = SC_PAT_EDGE      + N_PAT_PH;      // 1
+    static constexpr int SC_PAT_D8        = SC_PAT_ROW2      + N_PAT_PH;      // 1
+    static constexpr int SC_PAT_D7        = SC_PAT_D8        + N_PAT_PH;      // 1
+    static constexpr int SC_PAT_C24_DELTA = SC_PAT_D7        + N_PAT_PH;      // 1 (P2 only)
+    static constexpr int SC_PAT_D7_DELTA  = SC_PAT_C24_DELTA + (USE_P2 ? 1 : 0); // 1 (P2 only)
+    static constexpr int SC_PAT_FILM      = SC_PAT_D7_DELTA  + (USE_P2 ? 1 : 0); // 1 (P2 only)
 
-    static constexpr int SC_STEM_W      = SC_PAT_D7      + N_PAT_PH;        // 48
-    static constexpr int SC_STEM_PAT_G  = SC_STEM_W      + C;               // 1
-    static constexpr int SC_STEM_POS_B  = SC_STEM_PAT_G  + 1;               // 10
-    static constexpr int SC_STEM_PH_W   = SC_STEM_POS_B  + ORBITS;          // 2
-    static constexpr int SC_STEM_Q_G    = SC_STEM_PH_W   + 2;               // 2
-    static constexpr int SC_GLOB_W      = SC_STEM_Q_G    + 2;               // 6
+    static constexpr int SC_STEM_W      = SC_PAT_FILM    + (USE_P2 ? 1 : 0);           // 1 (P2) or 48
+    static constexpr int SC_STEM_PAT_G  = SC_STEM_W      + (USE_P2 ? 1 : C);           // 1
+    static constexpr int SC_STEM_POS_B  = SC_STEM_PAT_G  + 1;                          // 1 (P2) or 10
+    static constexpr int SC_STEM_PH_W   = SC_STEM_POS_B  + (USE_P2 ? 1 : ORBITS);      // 2
+    static constexpr int SC_STEM_Q_G    = SC_STEM_PH_W   + 2;                          // 2
+    static constexpr int SC_GLOB_W      = SC_STEM_Q_G    + 2;                          // 1 (P2) or 6
 
-    static constexpr int SC_TICK_RMS_G  = SC_GLOB_W      + G_CTX;           // 6
-    static constexpr int SC_TICK_G      = SC_TICK_RMS_G  + N_TICKS;         // 6
-    static constexpr int SC_TICK_B      = SC_TICK_G      + N_TICKS;         // 6
-    static constexpr int SC_MID_POS_B   = SC_TICK_B      + N_TICKS;         // 20
+    static constexpr int SC_TICK_RMS_G  = SC_GLOB_W      + (USE_P2 ? 1 : G_CTX);       // 1 (P2) or 6
+    static constexpr int SC_TICK_G      = SC_TICK_RMS_G  + (USE_P2 ? 1 : N_TICKS);     // 1 (P2) or 6
+    static constexpr int SC_TICK_B      = SC_TICK_G      + (USE_P2 ? 1 : N_TICKS);     // 1 (P2) or 6
+    static constexpr int SC_MID_POS_B   = SC_TICK_B      + (USE_P2 ? 1 : N_TICKS);     // 1 (P2) or 20
 
     // Per-block scale offsets (relative to blk_sc_base(b)):
-    static constexpr int BSC_DW_W       = 0;                                // 48
-    static constexpr int BSC_AX_W       = BSC_DW_W       + C;               // 3
-    static constexpr int BSC_DW_B       = BSC_AX_W       + 3;               // 1
-    static constexpr int BSC_PH_W       = BSC_DW_B       + 1;               // 2
-    static constexpr int BSC_FILM_G     = BSC_PH_W       + 2;               // 2
-    static constexpr int BSC_PW1_W      = BSC_FILM_G     + 2;               // 96 (LSQ-INT4 per-row scale!)
-    static constexpr int BSC_PW1_B      = BSC_PW1_W      + PW_H;            // 1
-    static constexpr int BSC_PW2_W      = BSC_PW1_B      + 1;               // 48 (LSQ-INT4 per-row scale!)
-    static constexpr int BSC_PW2_B      = BSC_PW2_W      + C;               // 1
-    static constexpr int BLK_N_SC       = BSC_PW2_B      + 1;               // 202
+    static constexpr int BSC_DW_W       = 0;                                           // 3 per-orbit (P2) or 48 per-row
+    static constexpr int BSC_AX_W       = BSC_DW_W       + (USE_P2 ? 3 : C);           // 1 (P2) or 3
+    static constexpr int BSC_DW_B       = BSC_AX_W       + (USE_P2 ? 1 : 3);           // 1
+    static constexpr int BSC_PH_W       = BSC_DW_B       + 1;                          // 1 (P2) or 2
+    static constexpr int BSC_FILM_G     = BSC_PH_W       + (USE_P2 ? 1 : 2);           // 1 (P2) or 2
+    static constexpr int BSC_PW1_W      = BSC_FILM_G     + (USE_P2 ? 1 : 2);           // 96 (LSQ-NF4/INT8 per-row!)
+    static constexpr int BSC_PW1_B      = BSC_PW1_W      + PW_H;                       // 1
+    static constexpr int BSC_PW2_W      = BSC_PW1_B      + 1;                          // 48 (LSQ-NF4/INT8 per-row!)
+    static constexpr int BSC_PW2_B      = BSC_PW2_W      + C;                          // 1
+    static constexpr int BLK_N_SC       = BSC_PW2_B      + 1;                          // 153 (P2) or 202
 
-    static constexpr int SC_BLK_BASE    = SC_MID_POS_B   + 2 * ORBITS;
+    static constexpr int SC_BLK_BASE    = SC_MID_POS_B   + (USE_P2 ? 1 : 2 * ORBITS);
     static constexpr int blk_sc_base(int b) { return SC_BLK_BASE + b * BLK_N_SC; }
 
-    static constexpr int SE_ONE_N_SC    = SE_R + C;                         // 52
+    static constexpr int SE_ONE_N_SC    = SE_R + (USE_P2 ? 1 : C);                     // 5 (P2+: Q8_ROW se_w1 + Q8_1D se_w2) or 52
     static constexpr int SC_SE_BASE     = SC_BLK_BASE    + N_TICKS * BLK_N_SC;
     static constexpr int se_sc_w1(int s) { return SC_SE_BASE + s * SE_ONE_N_SC; }
     static constexpr int se_sc_w2(int s) { return SC_SE_BASE + s * SE_ONE_N_SC + SE_R; }
 
-    static constexpr int SC_FINAL_RMS   = SC_SE_BASE     + N_SE * SE_ONE_N_SC; // 1
-    static constexpr int SC_POL_W1      = SC_FINAL_RMS   + 1;                  // 32
-    static constexpr int SC_POL_POS_B1  = SC_POL_W1      + POL_H;              // 20
-    static constexpr int SC_POL_PH_W1   = SC_POL_POS_B1  + 2 * ORBITS;         // 2
-    static constexpr int SC_POL_FILM_G1 = SC_POL_PH_W1   + 2;                  // 2
-    static constexpr int SC_POL_XM_W1   = SC_POL_FILM_G1 + 2;                  // 2
-    static constexpr int SC_POL_CTX_W2  = SC_POL_XM_W1   + 2;                  // 32
-    static constexpr int SC_POL_W2      = SC_POL_CTX_W2  + POL_H;              // 6 (POL_PB)
-    static constexpr int SC_POL_B2      = SC_POL_W2      + POL_PB;             // 1
+    static constexpr int SC_FINAL_RMS   = SC_SE_BASE     + N_SE * SE_ONE_N_SC;         // 1
+    static constexpr int SC_POL_W1      = SC_FINAL_RMS   + 1;                          // 1 (P2+: Q8_1D) or 32 (per-row)
+    static constexpr int SC_POL_POS_B1  = SC_POL_W1      + (USE_P2 ? 1 : POL_H);       // 1 (P2) or 20
+    static constexpr int SC_POL_PH_W1   = SC_POL_POS_B1  + (USE_P2 ? 1 : 2 * ORBITS);  // 2
+    static constexpr int SC_POL_FILM_G1 = SC_POL_PH_W1   + 2;                          // 2
+    static constexpr int SC_POL_XM_W1   = SC_POL_FILM_G1 + 2;                          // 2
+    static constexpr int SC_POL_CTX_W2  = SC_POL_XM_W1   + 2;                          // 1 (P2) or 32
+    static constexpr int SC_POL_W2      = SC_POL_CTX_W2  + (USE_P2 ? 1 : POL_H);       // 1 (P2) or 6
+    static constexpr int SC_POL_B2      = SC_POL_W2      + (USE_P2 ? 1 : POL_PB);      // 1
 
-    static constexpr int SC_VAL_SKIP    = SC_POL_B2      + 1;                  // 6
-    static constexpr int SC_VAL_W1      = SC_VAL_SKIP    + N_PB;               // 32
-    static constexpr int SC_VAL_B1      = SC_VAL_W1      + VAL_H;              // 1
-    static constexpr int SC_VAL_FILM_G  = SC_VAL_B1      + 1;                  // 2
-    static constexpr int SC_VAL_PH_B    = SC_VAL_FILM_G  + 2;                  // 2
-    static constexpr int SC_VAL_W2      = SC_VAL_PH_B    + 2;                  // 6
-    static constexpr int SC_VAL_B2      = SC_VAL_W2      + N_PB;               // 1
-    static constexpr int SC_WIN_W2      = SC_VAL_B2      + 1;                  // 6
-    static constexpr int SC_WIN_B2      = SC_WIN_W2      + N_PB;               // 1
+    static constexpr int SC_VAL_SKIP    = SC_POL_B2      + 1;                          // 1 (P2) or 6
+    static constexpr int SC_VAL_W1      = SC_VAL_SKIP    + (USE_P2 ? 1 : N_PB);        // 32 (per-row!)
+    static constexpr int SC_VAL_B1      = SC_VAL_W1      + VAL_H;                      // 1
+    static constexpr int SC_VAL_FILM_G  = SC_VAL_B1      + 1;                          // 2
+    static constexpr int SC_VAL_PH_B    = SC_VAL_FILM_G  + 2;                          // 2
+    static constexpr int SC_VAL_W2      = SC_VAL_PH_B    + 2;                          // 6 (Q8_ROW on ALL variants incl. P2+!)
+    static constexpr int SC_VAL_B2      = SC_VAL_W2      + N_PB;                       // 1
+    static constexpr int SC_WIN_W2      = SC_VAL_B2      + 1;                          // 1 (P2) or 6
+    static constexpr int SC_WIN_B2      = SC_WIN_W2      + (USE_P2 ? 1 : N_PB);        // 1
 
-    static constexpr int SC_F0_LO       = SC_WIN_B2      + 1;                  // 1
-    static constexpr int SC_F0_HI       = SC_F0_LO       + 1;                  // 1
-    static constexpr int N_SCALES       = SC_F0_HI       + 1;                  // 1,793
+    static constexpr int SC_F0_LO       = SC_WIN_B2      + 1;                          // 1
+    static constexpr int SC_F0_HI       = SC_F0_LO       + 1;                          // 1
+    static constexpr int N_SCALES       = SC_F0_HI       + 1;                          // 1,029 (P2+) or 1,793
+
+    // Compile-time LeanSc++ / FullSc scale index helpers (zero runtime overhead!)
+    static constexpr int sc_stem_w(int c)             { return SC_STEM_W      + (USE_P2 ? 0 : c); }
+    static constexpr int sc_stem_pos_b(int orb)       { return SC_STEM_POS_B  + (USE_P2 ? 0 : orb); }
+    static constexpr int sc_glob_w(int g)             { return SC_GLOB_W      + (USE_P2 ? 0 : g); }
+    static constexpr int sc_tick_rms_g(int t)         { return SC_TICK_RMS_G  + (USE_P2 ? 0 : t); }
+    static constexpr int sc_tick_g(int t)             { return SC_TICK_G      + (USE_P2 ? 0 : t); }
+    static constexpr int sc_tick_b(int t)             { return SC_TICK_B      + (USE_P2 ? 0 : t); }
+    static constexpr int sc_mid_pos_b(int ph_i, int orb) { return SC_MID_POS_B + (USE_P2 ? 0 : (ph_i * ORBITS + orb)); }
+    static constexpr int bsc_ax_w(int r)              { return BSC_AX_W       + (USE_P2 ? 0 : r); }
+    static constexpr int bsc_ph_w(int r)              { return BSC_PH_W       + (USE_P2 ? 0 : r); }
+    static constexpr int bsc_film_g(int r)            { return BSC_FILM_G     + (USE_P2 ? 0 : r); }
+    static constexpr int se_sc_w1_row(int s, int r)   { return se_sc_w1(s)    + r; }
+    static constexpr int se_sc_w2_row(int s, int c)   { return se_sc_w2(s)    + (USE_P2 ? 0 : c); }
+    static constexpr int sc_pol_w1(int m)             { return SC_POL_W1      + (USE_P2 ? 0 : m); }
+    static constexpr int sc_pol_pos_b1(int ph_i, int orb) { return SC_POL_POS_B1 + (USE_P2 ? 0 : (ph_i * ORBITS + orb)); }
+    static constexpr int sc_pol_ctx_w2(int m)         { return SC_POL_CTX_W2  + (USE_P2 ? 0 : m); }
+    static constexpr int sc_pol_w2(int b)             { return SC_POL_W2      + (USE_P2 ? 0 : b); }
+    static constexpr int sc_val_skip(int b)           { return SC_VAL_SKIP    + (USE_P2 ? 0 : b); }
+    static constexpr int sc_val_w2(int b)             { return SC_VAL_W2      + b; }
+    static constexpr int sc_win_w2(int b)             { return SC_WIN_W2      + (USE_P2 ? 0 : b); }
 
     // ------------------------------------------------------------------------
     // Exact Byte Offsets inside Packed File / LDS Blob (8B-WMMA / 16B-Total!)
     // ------------------------------------------------------------------------
-    static constexpr int OFF_SCALES     = 64;
-    static constexpr int OFF_WEIGHTS    = v28_align16(OFF_SCALES + N_SCALES * 2);         // 3,664
+    static constexpr int OFF_SCALES        = 64;
+    static constexpr int OFF_WEIGHTS       = v28_align16(OFF_SCALES + N_SCALES * 2);      // 2,144 (P2) or 3,664
 
-    static constexpr int OFF_PAT_C24    = OFF_WEIGHTS;                                    // 3,280
-    static constexpr int OFF_PAT_EDGE   = OFF_PAT_C24    + N_PAT_PH * 3280;               // 1,640
-    static constexpr int OFF_PAT_ROW2   = OFF_PAT_EDGE   + N_PAT_PH * 1640;               // 1,640
-    static constexpr int OFF_PAT_D8     = OFF_PAT_ROW2   + N_PAT_PH * 1640;               // 1,640
-    static constexpr int OFF_PAT_D7     = OFF_PAT_D8     + N_PAT_PH * 1640;               // 560
+    static constexpr int OFF_PAT_C24       = OFF_WEIGHTS;                                 // 3,280
+    static constexpr int OFF_PAT_EDGE      = OFF_PAT_C24    + N_PAT_PH * 3280;            // 1,640
+    static constexpr int OFF_PAT_ROW2      = OFF_PAT_EDGE   + N_PAT_PH * 1640;            // 1,640
+    static constexpr int OFF_PAT_D8        = OFF_PAT_ROW2   + N_PAT_PH * 1640;            // 1,640
+    static constexpr int OFF_PAT_D7        = OFF_PAT_D8     + N_PAT_PH * 1640;            // 560
+    static constexpr int OFF_PAT_C24_DELTA = OFF_PAT_D7     + N_PAT_PH * 560;             // 1,640 B NF4 (P2 only)
+    static constexpr int OFF_PAT_D7_DELTA  = OFF_PAT_C24_DELTA + (USE_P2 ? 1640 : 0);     //   280 B NF4 (P2 only)
+    static constexpr int OFF_PAT_FILM      = OFF_PAT_D7_DELTA  + (USE_P2 ?  280 : 0);     //    10 B INT8 [2,5] (P2 only)
 
-    static constexpr int OFF_STEM_W     = v28_align8(OFF_PAT_D7 + N_PAT_PH * 560);        // 48 * 16 (8B-aligned)
+    static constexpr int OFF_STEM_W     = v28_align8(OFF_PAT_FILM + (USE_P2 ? 10 : 0));   // 48 * 16 (8B-aligned)
     static constexpr int OFF_STEM_PAT_G = OFF_STEM_W     + C * C_IN;                      // 48
     static constexpr int OFF_STEM_POS_B = OFF_STEM_PAT_G + C;                             // 480
     static constexpr int OFF_STEM_PH_W  = OFF_STEM_POS_B + ORBITS * C;                    // 96
@@ -276,30 +307,33 @@ struct Aoi64V29LayoutT {
     static constexpr int RAW_BYTES      = OFF_F0_HI      + F0_DIM;
     static constexpr int TOTAL_BYTES    = v28_align16(RAW_BYTES);
 
-    static_assert(N_SCALES == 1793, "O29 exact scale count mismatch");
-    static_assert(TOTAL_BYTES == (LAST_BLK_Q8 ? 63888 : 59280), "O29 exact byte size mismatch");
-    static_assert(OFF_WEIGHTS == 3664 && OFF_STEM_W == 12424 && OFF_GLOB_W == 13912, "O29 stem/glob off mismatch");
-    static_assert(OFF_BLK_BASE == 15928 && BLK_BYTES == 5280 && BLK_BYTES_Q8 == 9888, "O29 blk off mismatch");
-    static_assert(OFF_SE_BASE == 47608 + BLK_EXTRA && OFF_FINAL_RMS == 50104 + BLK_EXTRA, "O29 se/rms off mismatch");
-    static_assert(OFF_POL_W2 == 52808 + BLK_EXTRA && OFF_VAL_FILM_G == 58732 + BLK_EXTRA && OFF_F0_LO == 59256 + BLK_EXTRA, "O29 head off mismatch");
-    static_assert(SC_BLK_BASE == 112 && SC_SE_BASE == 1324 && SC_VAL_FILM_G == 1773 && SC_F0_LO == 1791, "O29 sc mismatch");
-    static_assert(TOTAL_BYTES <= 65331, "O29 blob must fit <= 65,331 B (63.800 KiB)!");
+    static_assert(N_SCALES == (USE_P2 ? 1029 : 1793), "O29 exact scale count mismatch");
+    static_assert(TOTAL_BYTES == (USE_P2 ? 64288 : (LAST_BLK_Q8 ? 63888 : 59280)), "O29 exact byte size mismatch");
+    static_assert(USE_P2 ? (OFF_WEIGHTS == 2128 && OFF_PAT_C24_DELTA == 10888 && OFF_PAT_D7_DELTA == 12528 && OFF_PAT_FILM == 12808 && OFF_STEM_W == 12824 && OFF_GLOB_W == 14312)
+                         : (OFF_WEIGHTS == 3664 && OFF_STEM_W == 12424 && OFF_GLOB_W == 13912), "O29 stem/glob off mismatch");
+    static_assert(USE_P2 ? (OFF_BLK_BASE == 16328 && OFF_SE_BASE == 52616 && OFF_FINAL_RMS == 55112 && OFF_POL_W2 == 57816 && OFF_VAL_FILM_G == 63740 && OFF_F0_LO == 64264)
+                         : (OFF_BLK_BASE == 15928 && OFF_SE_BASE == 47608 + BLK_EXTRA && OFF_FINAL_RMS == 50104 + BLK_EXTRA && OFF_POL_W2 == 52808 + BLK_EXTRA && OFF_VAL_FILM_G == 58732 + BLK_EXTRA && OFF_F0_LO == 59256 + BLK_EXTRA), "O29 blk/head off mismatch");
+    static_assert(BLK_BYTES == 5280 && BLK_BYTES_Q8 == 9888, "O29 blk size mismatch");
+    static_assert(USE_P2 ? (SC_BLK_BASE == 20 && BLK_N_SC == 153 && SC_SE_BASE == 938 && SC_POL_W1 == 969 && SC_VAL_W1 == 981 && SC_VAL_W2 == 1018 && SC_F0_LO == 1027)
+                         : (SC_BLK_BASE == 112 && SC_SE_BASE == 1324 && SC_VAL_FILM_G == 1773 && SC_F0_LO == 1791), "O29 sc mismatch");
+    static_assert(TOTAL_BYTES + (USE_NF4 ? 1024 : 0) <= 65331, "O29 total CU-LDS (blob + NF4 LUT) must fit <= 65,331 B (63.800 KiB)!");
     static_assert((TOTAL_BYTES % 16) == 0, "O29 blob must be 16B aligned!");
     static_assert((OFF_STEM_W % 8) == 0 && (OFF_GLOB_W % 8) == 0 && (OFF_BLK_BASE % 8) == 0, "Align8 check");
     static_assert((BO_PW1_W % 8) == 0 && (BO_PW2_W % 8) == 0 && (BO_PW2_W_Q8 % 8) == 0 && (BLK_BYTES % 8) == 0 && (BLK_BYTES_Q8 % 8) == 0, "Block align8 check");
     static_assert((OFF_SE_BASE % 8) == 0 && (OFF_POL_W1 % 8) == 0 && (OFF_POL_CTX_W2 % 8) == 0, "SE/Pol align8 check");
 };
 
-using Aoi64V29BLayout = Aoi64V29LayoutT<false, false>;
-using Aoi64V29CLayout = Aoi64V29LayoutT<true,  false>;
-using Aoi64V29NLayout = Aoi64V29LayoutT<true,  true>;
+using Aoi64V29BLayout = Aoi64V29LayoutT<false, false, false>;
+using Aoi64V29CLayout = Aoi64V29LayoutT<true,  false, false>;
+using Aoi64V29NLayout = Aoi64V29LayoutT<true,  true,  false>;
+using Aoi64V29PLayout = Aoi64V29LayoutT<true,  true,  true>;
 
 // ============================================================================
 // Host Validation Helper
 // ============================================================================
-template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 inline bool validate_v29_blob(const uint8_t* bytes, size_t nbytes) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     if (!bytes || nbytes < (size_t)L::TOTAL_BYTES) return false;
     Aoi64V29Header hdr;
     std::memcpy(&hdr, bytes, sizeof(hdr));
@@ -313,14 +347,15 @@ inline bool validate_v29_blob(const uint8_t* bytes, size_t nbytes) {
            hdr.off_weights == (uint32_t)L::OFF_WEIGHTS;
 }
 
-inline bool validate_v29b_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<false, false>(bytes, nbytes); }
-inline bool validate_v29c_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<true,  false>(bytes, nbytes); }
-inline bool validate_v29n_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<true,  true>(bytes, nbytes); }
+inline bool validate_v29b_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<false, false, false>(bytes, nbytes); }
+inline bool validate_v29c_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<true,  false, false>(bytes, nbytes); }
+inline bool validate_v29n_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<true,  true,  false>(bytes, nbytes); }
+inline bool validate_v29p_blob(const uint8_t* bytes, size_t nbytes) { return validate_v29_blob<true,  true,  true>(bytes, nbytes); }
 
 // ============================================================================
 // Exact CPU Reference Evaluator (Bit-Exact with O29B Q4, O29C LastBlk-Q8, & O29N NF4!)
 // ============================================================================
-template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false>
+template <bool LAST_BLK_Q8 = false, bool USE_NF4 = false, bool USE_P2 = false>
 inline void cpu_eval_dual_v29(
     const uint8_t* blob,
     uint64_t P,
@@ -329,7 +364,7 @@ inline void cpu_eval_dual_v29(
     float& out_win_logit,
     float* out_pol
 ) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     constexpr int C = L::C;
     const uint16_t* sc_u16 = reinterpret_cast<const uint16_t*>(blob + L::OFF_SCALES);
     const int8_t*   wb     = reinterpret_cast<const int8_t*>(blob);
@@ -351,9 +386,19 @@ inline void cpu_eval_dual_v29(
     float phase = (float)empties * (1.0f / 60.0f);
     float phase2 = phase * phase;
 
-    // 1. 1-Phase 5-Family 22-instance Pattern Eval
+    // 1. 1-Phase 5-Family 22-instance Pattern Eval (+ O29P Base-INT8 + (t-0.5)*Delta(NF4) + 5-Fam PAT Phase-FiLM!)
     static constexpr int FAM_OFF[5] = {L::OFF_PAT_C24, L::OFF_PAT_EDGE, L::OFF_PAT_ROW2, L::OFF_PAT_D8, L::OFF_PAT_D7};
     static constexpr int FAM_SC[5]  = {L::SC_PAT_C24,  L::SC_PAT_EDGE,  L::SC_PAT_ROW2,  L::SC_PAT_D8,  L::SC_PAT_D7};
+    const float dt_ph = std::max(0.0f, std::min(1.0f, ((float)empties - 14.0f) * (1.0f / 34.0f))) - 0.5f;
+    float pat_film_mul[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    if constexpr (USE_P2) {
+        float sc_pf = sc(L::SC_PAT_FILM);
+        for (int f = 0; f < 5; ++f) {
+            float pf0 = (float)wb[L::OFF_PAT_FILM + f] * sc_pf;
+            float pf1 = (float)wb[L::OFF_PAT_FILM + 5 + f] * sc_pf;
+            pat_film_mul[f] = 1.0f + phase * pf0 + phase2 * pf1;
+        }
+    }
 
     float pv22[22] = {0.0f};
     for (int inst = 0; inst < 22; ++inst) {
@@ -368,7 +413,18 @@ inline void cpu_eval_dual_v29(
         CanonPat cp = (fam == 0) ? canon_nosym_swap_8_packed(pk)
                     : ((fam < 4) ? canon_pal_swap_8_packed(pk) : canon_pal_swap_7_packed(pk));
         if (cp.sign == 0) { pv22[inst] = 0.0f; continue; }
-        pv22[inst] = (float)wb[FAM_OFF[fam] + cp.idx] * sc(FAM_SC[fam]) * (float)cp.sign;
+        float v = (float)wb[FAM_OFF[fam] + cp.idx] * sc(FAM_SC[fam]) * (float)cp.sign;
+        if constexpr (USE_P2) {
+            if (fam == 0) {
+                float dv = v29_unpack_nf4_elem(ub + L::OFF_PAT_C24_DELTA, cp.idx) * sc(L::SC_PAT_C24_DELTA) * (float)cp.sign;
+                v += dt_ph * dv;
+            } else if (fam == 4) {
+                float dv = v29_unpack_nf4_elem(ub + L::OFF_PAT_D7_DELTA, cp.idx) * sc(L::SC_PAT_D7_DELTA) * (float)cp.sign;
+                v += dt_ph * dv;
+            }
+            v *= pat_film_mul[fam];
+        }
+        pv22[inst] = v;
     }
 
     float q24s[4], q24m[4];
@@ -401,7 +457,7 @@ inline void cpu_eval_dual_v29(
         float s = 0.0f;
         const int8_t* row = wb + L::OFF_GLOB_W + g * 32;
         for (int k = 0; k < 32; ++k) s += aux32[k] * (float)row[k];
-        g_ctx[g] = std::tanh(s * sc(L::SC_GLOB_W + g));
+        g_ctx[g] = std::tanh(s * sc(L::sc_glob_w(g)));
     }
 
     // 2. SWAR-16 Stem -> x[64][48]
@@ -416,12 +472,12 @@ inline void cpu_eval_dual_v29(
         swar_v25_square_feats(sctx, sq, f16, true, odd_mask);
         int q = ((sq >> 3) >= 4 ? 2 : 0) + ((sq & 7) >= 4 ? 1 : 0);
         int orb = sq_d4_orbit(sq);
-        float sc_spb = sc(L::SC_STEM_POS_B + orb);
+        float sc_spb = sc(L::sc_stem_pos_b(orb));
         for (int c = 0; c < C; ++c) {
             float s = 0.0f;
             const int8_t* sw = wb + L::OFF_STEM_W + c * 16;
             for (int k = 0; k < 16; ++k) s += f16[k] * (float)sw[k];
-            float v = s * sc(L::SC_STEM_W + c)
+            float v = s * sc(L::sc_stem_w(c))
                     + pat_tot * (float)wb[L::OFF_STEM_PAT_G + c] * sc_spg
                     + q24s[q] * (float)wb[L::OFF_STEM_Q_G + c] * sc_sqg0
                     + q24m[q] * (float)wb[L::OFF_STEM_Q_G + C + c] * sc_sqg1
@@ -437,9 +493,9 @@ inline void cpu_eval_dual_v29(
     for (int tick = 0; tick < L::N_TICKS; ++tick) {
         int boff = L::blk_off(tick);
         int bsc  = L::blk_sc_base(tick);
-        float sc_trg = sc(L::SC_TICK_RMS_G + tick);
-        float sc_tg  = sc(L::SC_TICK_G + tick);
-        float sc_tb  = sc(L::SC_TICK_B + tick);
+        float sc_trg = sc(L::sc_tick_rms_g(tick));
+        float sc_tg  = sc(L::sc_tick_g(tick));
+        float sc_tb  = sc(L::sc_tick_b(tick));
         for (int sq = 0; sq < 64; ++sq) {
             float ss = 0.0f;
             for (int c = 0; c < C; ++c) ss += x[sq][c] * x[sq][c];
@@ -467,12 +523,12 @@ inline void cpu_eval_dual_v29(
             }
         }
 
-        float sc_ax0 = sc(bsc + L::BSC_AX_W + 0) * 0.125f;
-        float sc_ax1 = sc(bsc + L::BSC_AX_W + 1) * (1.0f / 64.0f);
-        float sc_ax2 = sc(bsc + L::BSC_AX_W + 2) * 0.125f;
+        float sc_ax0 = sc(bsc + L::bsc_ax_w(0)) * 0.125f;
+        float sc_ax1 = sc(bsc + L::bsc_ax_w(1)) * (1.0f / 64.0f);
+        float sc_ax2 = sc(bsc + L::bsc_ax_w(2)) * 0.125f;
         float sc_db  = sc(bsc + L::BSC_DW_B);
-        float sc_ph0 = sc(bsc + L::BSC_PH_W + 0), sc_ph1 = sc(bsc + L::BSC_PH_W + 1);
-        float sc_fg0 = sc(bsc + L::BSC_FILM_G + 0), sc_fg1 = sc(bsc + L::BSC_FILM_G + 1);
+        float sc_ph0 = sc(bsc + L::bsc_ph_w(0)), sc_ph1 = sc(bsc + L::bsc_ph_w(1));
+        float sc_fg0 = sc(bsc + L::bsc_film_g(0)), sc_fg1 = sc(bsc + L::bsc_film_g(1));
 
         const int8_t* dw_w = wb + boff + L::BO_DW_W;
         const int8_t* ax_w = wb + boff + L::BO_AX_W;
@@ -481,10 +537,17 @@ inline void cpu_eval_dual_v29(
         const int8_t* fg_w = wb + boff + L::BO_FILM_G;
 
         for (int c = 0; c < C; ++c) {
-            float sc_dw = sc(bsc + L::BSC_DW_W + c);
-            float kc = (float)dw_w[c * 3 + 0] * sc_dw;
-            float ko = (float)dw_w[c * 3 + 1] * sc_dw;
-            float kd = (float)dw_w[c * 3 + 2] * sc_dw;
+            float kc, ko, kd;
+            if constexpr (USE_P2) {
+                kc = (float)dw_w[c * 3 + 0] * sc(bsc + L::BSC_DW_W + 0);
+                ko = (float)dw_w[c * 3 + 1] * sc(bsc + L::BSC_DW_W + 1);
+                kd = (float)dw_w[c * 3 + 2] * sc(bsc + L::BSC_DW_W + 2);
+            } else {
+                float sc_dw = sc(bsc + L::BSC_DW_W + c);
+                kc = (float)dw_w[c * 3 + 0] * sc_dw;
+                ko = (float)dw_w[c * 3 + 1] * sc_dw;
+                kd = (float)dw_w[c * 3 + 2] * sc_dw;
+            }
             float a_rc = (float)ax_w[0 * C + c] * sc_ax0;
             float a_g  = (float)ax_w[1 * C + c] * sc_ax1;
             float a_dg = (float)ax_w[2 * C + c] * sc_ax2;
@@ -576,12 +639,12 @@ inline void cpu_eval_dual_v29(
             for (int r = 0; r < L::SE_R; ++r) {
                 float acc = 0.0f;
                 for (int k = 0; k < L::SE_IN; ++k) acc += se_in[k] * (float)sw1[r * L::SE_IN + k];
-                sh[r] = hswish(acc * sc(L::se_sc_w1(s_idx) + r));
+                sh[r] = hswish(acc * sc(L::se_sc_w1_row(s_idx, r)));
             }
             for (int c = 0; c < C; ++c) {
                 float acc = 0.0f;
                 for (int r = 0; r < L::SE_R; ++r) acc += sh[r] * (float)sw2[c * L::SE_R + r];
-                float z = acc * sc(L::se_sc_w2(s_idx) + c);
+                float z = acc * sc(L::se_sc_w2_row(s_idx, c));
                 float gate = 2.0f / (1.0f + std::exp(-z));
                 for (int sq = 0; sq < 64; ++sq) y[sq][c] *= gate;
             }
@@ -593,8 +656,8 @@ inline void cpu_eval_dual_v29(
         if (tick == L::MID_TICK) {
             for (int sq = 0; sq < 64; ++sq) {
                 int orb = sq_d4_orbit(sq);
-                float sc_m0 = sc(L::SC_MID_POS_B + orb);
-                float sc_m1 = sc(L::SC_MID_POS_B + L::ORBITS + orb);
+                float sc_m0 = sc(L::sc_mid_pos_b(0, orb));
+                float sc_m1 = sc(L::sc_mid_pos_b(1, orb));
                 const int8_t* mp0 = wb + L::OFF_MID_POS_B + orb * C;
                 const int8_t* mp1 = wb + L::OFF_MID_POS_B + (L::ORBITS + orb) * C;
                 for (int c = 0; c < C; ++c) {
@@ -646,12 +709,12 @@ inline void cpu_eval_dual_v29(
         for (int m = 0; m < L::POL_H; ++m) {
             float bw = 0.0f;
             for (int b = 0; b < L::POL_PB; ++b) {
-                bw += pb6[b] * (float)wb[L::OFF_POL_W2 + b * L::POL_H + m] * sc(L::SC_POL_W2 + b);
+                bw += pb6[b] * (float)wb[L::OFF_POL_W2 + b * L::POL_H + m] * sc(L::sc_pol_w2(b));
             }
             float dc = 0.0f;
             const int8_t* wc = wb + L::OFF_POL_CTX_W2 + m * 8;
             for (int k = 0; k < 8; ++k) dc += pctx_in[k] * (float)wc[k];
-            pw2_eff[m] = bw + dc * sc(L::SC_POL_CTX_W2 + m);
+            pw2_eff[m] = bw + dc * sc(L::sc_pol_ctx_w2(m));
         }
         float sc_pb2 = sc(L::SC_POL_B2);
         float pb2_eff = 0.0f;
@@ -661,8 +724,8 @@ inline void cpu_eval_dual_v29(
         float sc_pph0 = sc(L::SC_POL_PH_W1   + 0), sc_pph1 = sc(L::SC_POL_PH_W1   + 1);
         for (int sq = 0; sq < 64; ++sq) {
             int orb = sq_d4_orbit(sq);
-            float sc_pe = sc(L::SC_POL_POS_B1 + orb);
-            float sc_pl = sc(L::SC_POL_POS_B1 + L::ORBITS + orb);
+            float sc_pe = sc(L::sc_pol_pos_b1(0, orb));
+            float sc_pl = sc(L::sc_pol_pos_b1(1, orb));
             const int8_t* ppb_e = wb + L::OFF_POL_POS_B1 + orb * L::POL_H;
             const int8_t* ppb_l = wb + L::OFF_POL_POS_B1 + (L::ORBITS + orb) * L::POL_H;
             float lg = pb2_eff;
@@ -675,7 +738,7 @@ inline void cpu_eval_dual_v29(
                 float b0 = phase * ((float)wb[L::OFF_POL_PH_W1 + m] * sc_pph0)
                          + phase2 * ((float)wb[L::OFF_POL_PH_W1 + L::POL_H + m] * sc_pph1)
                          + w_early * ((float)ppb_e[m] * sc_pe) + w_late * ((float)ppb_l[m] * sc_pl);
-                float phid = hswish((s * sc(L::SC_POL_W1 + m)) * g0 + b0);
+                float phid = hswish((s * sc(L::sc_pol_w1(m))) * g0 + b0);
                 lg += phid * pw2_eff[m];
             }
             out_pol[sq] = lg;
@@ -715,8 +778,8 @@ inline void cpu_eval_dual_v29(
         const int8_t* vsk = wb + L::OFF_VAL_SKIP + b * 5;
         for (int k = 0; k < L::VAL_H; ++k) { dv += vh[k] * (float)vw2[k]; dw += vh[k] * (float)ww2[k]; }
         for (int f = 0; f < 5; ++f) sk += ps[f] * (float)vsk[f];
-        vv_delta += pb6[b] * (dv * sc(L::SC_VAL_W2 + b) + (float)wb[L::OFF_VAL_B2 + b] * sc_vb2 + sk * sc(L::SC_VAL_SKIP + b));
-        ww       += pb6[b] * (dw * sc(L::SC_WIN_W2 + b) + (float)wb[L::OFF_WIN_B2 + b] * sc_wb2);
+        vv_delta += pb6[b] * (dv * sc(L::sc_val_w2(b)) + (float)wb[L::OFF_VAL_B2 + b] * sc_vb2 + sk * sc(L::sc_val_skip(b)));
+        ww       += pb6[b] * (dw * sc(L::sc_win_w2(b)) + (float)wb[L::OFF_WIN_B2 + b] * sc_wb2);
     }
 
     constexpr uint64_t CORNER_MASK = 0x8100000000000081ULL;
@@ -742,13 +805,16 @@ inline void cpu_eval_dual_v29(
 }
 
 inline void cpu_eval_dual_v29b(const uint8_t* blob, uint64_t P, uint64_t O, float& v, float& w, float* p) {
-    cpu_eval_dual_v29<false, false>(blob, P, O, v, w, p);
+    cpu_eval_dual_v29<false, false, false>(blob, P, O, v, w, p);
 }
 inline void cpu_eval_dual_v29c(const uint8_t* blob, uint64_t P, uint64_t O, float& v, float& w, float* p) {
-    cpu_eval_dual_v29<true, false>(blob, P, O, v, w, p);
+    cpu_eval_dual_v29<true, false, false>(blob, P, O, v, w, p);
 }
 inline void cpu_eval_dual_v29n(const uint8_t* blob, uint64_t P, uint64_t O, float& v, float& w, float* p) {
-    cpu_eval_dual_v29<true, true>(blob, P, O, v, w, p);
+    cpu_eval_dual_v29<true, true, false>(blob, P, O, v, w, p);
+}
+inline void cpu_eval_dual_v29p(const uint8_t* blob, uint64_t P, uint64_t O, float& v, float& w, float* p) {
+    cpu_eval_dual_v29<true, true, true>(blob, P, O, v, w, p);
 }
 
 } // namespace othello_v9

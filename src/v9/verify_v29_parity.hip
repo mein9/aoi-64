@@ -62,9 +62,9 @@ static std::vector<BoardInputV5> generate_test_boards(int N) {
     return out;
 }
 
-template <bool LAST_BLK_Q8, bool USE_NF4 = false>
+template <bool LAST_BLK_Q8, bool USE_NF4 = false, bool USE_P2 = false>
 static std::vector<uint8_t> make_deterministic_v29_blob(uint32_t seed) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
     std::vector<uint8_t> buf(L::TOTAL_BYTES, 0);
     Aoi64V29Header hdr{};
     hdr.magic       = L::MAGIC;
@@ -91,6 +91,16 @@ static std::vector<uint8_t> make_deterministic_v29_blob(uint32_t seed) {
     int8_t* wb = reinterpret_cast<int8_t*>(buf.data());
     for (int i = L::OFF_WEIGHTS; i < L::RAW_BYTES; ++i) wb[i] = (int8_t)w8_dist(rng);
 
+    if constexpr (USE_P2) {
+        std::uniform_int_distribution<int> u4_dist(0, 15);
+        for (int i = 0; i < 1640; ++i) {
+            buf[L::OFF_PAT_C24_DELTA + i] = (uint8_t)((u4_dist(rng) & 0x0F) | ((u4_dist(rng) & 0x0F) << 4));
+        }
+        for (int i = 0; i < 280; ++i) {
+            buf[L::OFF_PAT_D7_DELTA + i] = (uint8_t)((u4_dist(rng) & 0x0F) | ((u4_dist(rng) & 0x0F) << 4));
+        }
+    }
+
     for (int blk = 0; blk < L::N_TICKS; ++blk) {
         if (LAST_BLK_Q8 && blk == L::N_TICKS - 1) continue; // INT8 already filled by w8_dist!
         int boff = L::blk_off(blk);
@@ -116,23 +126,24 @@ static std::vector<uint8_t> make_deterministic_v29_blob(uint32_t seed) {
     return buf;
 }
 
-template <bool LAST_BLK_Q8, bool USE_NF4 = false>
+template <bool LAST_BLK_Q8, bool USE_NF4 = false, bool USE_P2 = false>
 static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
                           bool do_eval_pos, uint64_t eval_P, uint64_t eval_O) {
-    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4>;
-    const char* tag = USE_NF4 ? "O29N" : (LAST_BLK_Q8 ? "O29C" : "O29B");
-    if (!validate_v29_blob<LAST_BLK_Q8, USE_NF4>(blob.data(), blob.size())) {
+    using L = Aoi64V29LayoutT<LAST_BLK_Q8, USE_NF4, USE_P2>;
+    const char* tag = USE_P2 ? "O29P" : (USE_NF4 ? "O29N" : (LAST_BLK_Q8 ? "O29C" : "O29B"));
+    if (!validate_v29_blob<LAST_BLK_Q8, USE_NF4, USE_P2>(blob.data(), blob.size())) {
         std::fprintf(stderr, "[%s] Header/size validation FAILED!\n", tag);
         return 1;
     }
-    std::printf("[%s] Verified header (%d B = %.3f KiB <= 63.800 KiB | C=%d PW=%d 6B SE6 %s VAL_H=%d POL_PB=%d | n_sc=%d)\n",
-                tag, L::TOTAL_BYTES, (double)L::TOTAL_BYTES / 1024.0,
-                L::C, L::PW_H, USE_NF4 ? "B0..4-NF4+B5-INT8" : (LAST_BLK_Q8 ? "B0..4-INT4+B5-INT8" : "INT4-PW"),
+    std::printf("[%s] Verified header (%d B = %.3f KiB, +LUT=%d B <= 65,331 B | C=%d PW=%d 6B SE6 %s VAL_H=%d POL_PB=%d | n_sc=%d)\n",
+                tag, L::TOTAL_BYTES, (double)L::TOTAL_BYTES / 1024.0, L::TOTAL_BYTES + (USE_NF4 ? 1024 : 0),
+                L::C, L::PW_H,
+                USE_P2 ? "P2-BaseI8+DeltaNF4+LeanSc++" : (USE_NF4 ? "B0..4-NF4+B5-INT8" : (LAST_BLK_Q8 ? "B0..4-INT4+B5-INT8" : "INT4-PW")),
                 L::VAL_H, L::POL_PB, L::N_SCALES);
 
     if (do_eval_pos) {
         float vd = 0.0f, wl = 0.0f, pol[64]{};
-        cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4>(blob.data(), eval_P, eval_O, vd, wl, pol);
+        cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4, USE_P2>(blob.data(), eval_P, eval_O, vd, wl, pol);
         std::printf("EVAL_POS val_disc=%.7f win_logit=%.7f pol=", vd, wl);
         for (int sq = 0; sq < 64; ++sq) std::printf("%.7f%c", pol[sq], (sq == 63) ? '\n' : ',');
         return 0;
@@ -142,10 +153,10 @@ static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
     float max_dv_d4 = 0.0f, max_dw_d4 = 0.0f, max_dp_d4 = 0.0f;
     for (int b = 0; b < 32; ++b) {
         float v0 = 0, w0 = 0, p0[64]{};
-        cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4>(blob.data(), boards32[b].P, boards32[b].O, v0, w0, p0);
+        cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4, USE_P2>(blob.data(), boards32[b].P, boards32[b].O, v0, w0, p0);
         for (int sym = 1; sym < 8; ++sym) {
             float vs = 0, ws = 0, ps[64]{};
-            cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4>(blob.data(),
+            cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4, USE_P2>(blob.data(),
                 d4_transform_bb(boards32[b].P, sym), d4_transform_bb(boards32[b].O, sym), vs, ws, ps);
             max_dv_d4 = std::max(max_dv_d4, std::fabs(v0 - vs));
             max_dw_d4 = std::max(max_dw_d4, std::fabs(w0 - ws));
@@ -173,7 +184,7 @@ static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
     auto check_parity_wg = [&](auto wg_tag) -> bool {
         constexpr int WG_PAR = decltype(wg_tag)::value;
         int grid = (256 + (WG_PAR / 32) - 1) / (WG_PAR / 32);
-        hipLaunchKernelGGL((eval_lds_v29_kernel<WG_PAR, true, LAST_BLK_Q8, USE_NF4>), dim3(grid), dim3(WG_PAR), 0, 0,
+        hipLaunchKernelGGL((eval_lds_v29_kernel<WG_PAR, true, LAST_BLK_Q8, USE_NF4, USE_P2>), dim3(grid), dim3(WG_PAR), 0, 0,
                            d_blob, d_boards, 256, d_vals, d_wins, d_pols);
         (void)hipDeviceSynchronize();
 
@@ -186,7 +197,7 @@ static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
         int top1_ok = 0;
         for (int b = 0; b < 256; ++b) {
             float cv = 0, cw = 0, cp[64]{};
-            cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4>(blob.data(), boards256[b].P, boards256[b].O, cv, cw, cp);
+            cpu_eval_dual_v29<LAST_BLK_Q8, USE_NF4, USE_P2>(blob.data(), boards256[b].P, boards256[b].O, cv, cw, cp);
             float dv = std::fabs(cv - h_vals[b]);
             sum_dv += dv;
             max_dv = std::max(max_dv, dv);
@@ -214,7 +225,7 @@ static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
         constexpr int WG = decltype(wg_tag)::value;
         int gw = (512 + (WG / 32) - 1) / (WG / 32);
         for (int w = 0; w < 500; ++w) {
-            hipLaunchKernelGGL((eval_lds_v29_kernel<WG, false, LAST_BLK_Q8, USE_NF4>), dim3(gw), dim3(WG), 0, 0,
+            hipLaunchKernelGGL((eval_lds_v29_kernel<WG, false, LAST_BLK_Q8, USE_NF4, USE_P2>), dim3(gw), dim3(WG), 0, 0,
                                d_blob, d_boards, 512, d_vals, d_wins, nullptr);
         }
         (void)hipDeviceSynchronize();
@@ -224,21 +235,21 @@ static int run_verify_v29(const std::vector<uint8_t>& blob, bool cpu_only,
             hipEvent_t e0, e1; (void)hipEventCreate(&e0); (void)hipEventCreate(&e1);
             (void)hipEventRecord(e0);
             for (int it = 0; it < ITERS; ++it)
-                hipLaunchKernelGGL((eval_lds_v29_kernel<WG, true, LAST_BLK_Q8, USE_NF4>), dim3(g), dim3(WG), 0, 0,
+                hipLaunchKernelGGL((eval_lds_v29_kernel<WG, true, LAST_BLK_Q8, USE_NF4, USE_P2>), dim3(g), dim3(WG), 0, 0,
                                    d_blob, d_boards, B, d_vals, d_wins, d_pols);
             (void)hipEventRecord(e1); (void)hipEventSynchronize(e1);
             float ms_pol = 0; (void)hipEventElapsedTime(&ms_pol, e0, e1);
 
             (void)hipEventRecord(e0);
             for (int it = 0; it < ITERS; ++it)
-                hipLaunchKernelGGL((eval_lds_v29_kernel<WG, false, LAST_BLK_Q8, USE_NF4>), dim3(g), dim3(WG), 0, 0,
+                hipLaunchKernelGGL((eval_lds_v29_kernel<WG, false, LAST_BLK_Q8, USE_NF4, USE_P2>), dim3(g), dim3(WG), 0, 0,
                                    d_blob, d_boards, B, d_vals, d_wins, nullptr);
             (void)hipEventRecord(e1); (void)hipEventSynchronize(e1);
             float ms_val = 0; (void)hipEventElapsedTime(&ms_val, e0, e1);
 
             (void)hipEventRecord(e0);
             for (int it = 0; it < ITERS; ++it)
-                hipLaunchKernelGGL((eval_lds_v29_mixed_kernel<WG, LAST_BLK_Q8, USE_NF4>), dim3(g), dim3(WG), 0, 0,
+                hipLaunchKernelGGL((eval_lds_v29_mixed_kernel<WG, LAST_BLK_Q8, USE_NF4, USE_P2>), dim3(g), dim3(WG), 0, 0,
                                    d_blob, d_boards, B / 2, B, d_vals, d_wins, d_pols);
             (void)hipEventRecord(e1); (void)hipEventSynchronize(e1);
             float ms_mix = 0; (void)hipEventElapsedTime(&ms_mix, e0, e1);
@@ -260,6 +271,7 @@ int main(int argc, char** argv) {
     bool cpu_only = false;
     bool test_o29c = false;
     bool test_o29n = false;
+    bool test_o29p = false;
     std::string model_path;
     bool do_eval_pos = false;
     uint64_t eval_P = 0, eval_O = 0;
@@ -269,6 +281,7 @@ int main(int argc, char** argv) {
         if (a == "--cpu-only") cpu_only = true;
         else if (a == "--o29c") test_o29c = true;
         else if (a == "--o29n") test_o29n = true;
+        else if (a == "--o29p") test_o29p = true;
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--eval-pos" && i + 2 < argc) {
             do_eval_pos = true;
@@ -292,19 +305,24 @@ int main(int argc, char** argv) {
         std::fclose(fp);
         uint32_t magic = 0;
         if (blob.size() >= 4) std::memcpy(&magic, blob.data(), 4);
-        if (magic == MAGIC_AOI64_V29N) return run_verify_v29<true, true>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
-        if (magic == MAGIC_AOI64_V29C) return run_verify_v29<true, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
-        return run_verify_v29<false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        if (magic == MAGIC_AOI64_V29P) return run_verify_v29<true, true, true>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        if (magic == MAGIC_AOI64_V29N) return run_verify_v29<true, true, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        if (magic == MAGIC_AOI64_V29C) return run_verify_v29<true, false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        return run_verify_v29<false, false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
     }
 
+    if (test_o29p) {
+        auto blob = make_deterministic_v29_blob<true, true, true>(292932u);
+        return run_verify_v29<true, true, true>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+    }
     if (test_o29n) {
-        auto blob = make_deterministic_v29_blob<true, true>(292931u);
-        return run_verify_v29<true, true>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        auto blob = make_deterministic_v29_blob<true, true, false>(292931u);
+        return run_verify_v29<true, true, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
     }
     if (test_o29c) {
-        auto blob = make_deterministic_v29_blob<true, false>(292930u);
-        return run_verify_v29<true, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+        auto blob = make_deterministic_v29_blob<true, false, false>(292930u);
+        return run_verify_v29<true, false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
     }
-    auto blob = make_deterministic_v29_blob<false, false>(292929u);
-    return run_verify_v29<false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
+    auto blob = make_deterministic_v29_blob<false, false, false>(292929u);
+    return run_verify_v29<false, false, false>(blob, cpu_only, do_eval_pos, eval_P, eval_O);
 }

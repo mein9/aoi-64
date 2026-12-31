@@ -118,14 +118,14 @@ struct DevTensorMeta {
 };
 __constant__ DevTensorMeta c_o29n_tmeta[N_TENSORS];
 
-// 10 LSQ-NF4 matrix descriptors (blocks 0..4 pw1_w & pw2_w)
+// LSQ-NF4 matrix descriptors (10 for O29N, 12 for O29P: +pat_c24_delta, +pat_d7_delta)
 struct DevLsqNf4Meta {
     int w_off;
     int sc_off;
     int R;
     int K;
 };
-__constant__ DevLsqNf4Meta c_o29n_lsq_meta[10];
+__constant__ DevLsqNf4Meta c_o29n_lsq_meta[N_LSQ_MATS];
 
 template <typename T>
 __device__ __forceinline__ T to_act(float x) {
@@ -262,7 +262,12 @@ struct alignas(16) BoardCacheO29N {
     float    q24_max[4];
     float    c24_mm[4];    // [c24s_max, c24s_min, c24m_max, c24m_min]
     float    g_ctx[6];     // tanh(glob_w @ aux32)
-    float    pv[22];       // pattern instance values (signed)
+    float    pv[22];       // pattern instance values (signed, post-delta & post-pat_film)
+#ifdef O29P_MODE
+    float    pv_raw[22];   // pattern instance values pre-pat_film (for exact pat_film backward!)
+    float    pat_sc[5];    // 1 + ph*pat_film[0,f] + ph2*pat_film[1,f]
+    float    dt_ph;        // clamp((emp - 14)/34, 0, 1) - 0.5
+#endif
     int16_t  pat_idx[22];
     int8_t   pat_sgn[22];
     int8_t   _pad[2];
@@ -368,6 +373,28 @@ __global__ void k_o29n_quantize_params(
         return;
     }
 
+    if (tm.quant == (int)QuantKind::Q8_DW_ORBIT) {
+        // D4-exact 3-orbit per-column INT8 STE for DW_W [C, 3] (3 FP16 scales)
+        const int R = tm.n_rows;
+        const int K = tm.row_len; // == 3
+        __shared__ float s_csc[3];
+        if (tx < K) {
+            float mx = 0.0f;
+            for (int r = 0; r < R; ++r) mx = fmaxf(mx, fabsf(src[r * K + tx]));
+            mx = fmaxf(mx, 1e-6f);
+            s_csc[tx] = fmaxf((float)(_Float16)(mx * (1.0f / 127.0f)), 1e-7f);
+        }
+        __syncthreads();
+        for (int i = tx; i < tm.numel; i += blockDim.x) {
+            int col = i % K;
+            float sc = s_csc[col];
+            float q = fminf(127.0f, fmaxf(-127.0f, nearbyintf(src[i] / sc))) * sc;
+            dst_f[i] = q;
+            dst_b[i] = (bf16_t)q;
+        }
+        return;
+    }
+
     if (tm.quant == (int)QuantKind::LSQ_NF4) {
         const float* sc_p = W + tm.paired_sc_off;
         const int R = tm.n_rows;
@@ -395,7 +422,7 @@ __global__ void k_o29n_lsq_nf4_ste_bwd(
     int do_qat
 ) {
     const int m_id = blockIdx.x;
-    if (m_id >= 10) return;
+    if (m_id >= N_LSQ_MATS) return;
     const DevLsqNf4Meta lm = c_o29n_lsq_meta[m_id];
     const int tx = threadIdx.x;
     if (!do_qat) {
@@ -485,6 +512,13 @@ __global__ void k_o29n_prep_batch(
     float pv_l = 0.0f;
     int16_t pidx_l = 0;
     int8_t  psgn_l = 0;
+#ifdef O29P_MODE
+    const float dt_ph = fminf(1.0f, fmaxf(0.0f, ((float)empties - 14.0f) * (1.0f / 34.0f))) - 0.5f;
+    const float* pf_w = W_qat + K_LAYOUT.desc[P_PAT_FILM].offset;
+    float pat_sc_arr[5];
+    #pragma unroll
+    for (int f = 0; f < 5; ++f) pat_sc_arr[f] = 1.0f + ph * pf_w[f] + ph2 * pf_w[5 + f];
+#endif
     if (lane < 22) {
         uint32_t pk = 0u;
         int len = (lane >= 18) ? 7 : 8;
@@ -502,14 +536,26 @@ __global__ void k_o29n_prep_batch(
                                              : othello_v9::canon_pal_swap_7_packed(pk));
         pidx_l = (int16_t)cp.idx;
         psgn_l = (int8_t)cp.sign;
+        float pv_raw_l = 0.0f;
         if (cp.sign != 0) {
             int base_off = (fam == 0) ? K_LAYOUT.desc[P_PAT_C24].offset
                          : ((fam == 1) ? K_LAYOUT.desc[P_PAT_EDGE].offset
                          : ((fam == 2) ? K_LAYOUT.desc[P_PAT_ROW2].offset
                          : ((fam == 3) ? K_LAYOUT.desc[P_PAT_D8].offset
                                        : K_LAYOUT.desc[P_PAT_D7].offset)));
-            pv_l = W_qat[base_off + cp.idx] * (float)cp.sign;
+            float v_base = W_qat[base_off + cp.idx];
+#ifdef O29P_MODE
+            if (fam == 0)      v_base += dt_ph * W_qat[K_LAYOUT.desc[P_PAT_C24_DELTA].offset + cp.idx];
+            else if (fam == 4) v_base += dt_ph * W_qat[K_LAYOUT.desc[P_PAT_D7_DELTA].offset  + cp.idx];
+#endif
+            pv_raw_l = v_base * (float)cp.sign;
         }
+#ifdef O29P_MODE
+        pv_l = pv_raw_l * pat_sc_arr[fam];
+        bcache[b].pv_raw[lane] = pv_raw_l;
+#else
+        pv_l = pv_raw_l;
+#endif
         bcache[b].pat_idx[lane] = pidx_l;
         bcache[b].pat_sgn[lane] = psgn_l;
         bcache[b].pv[lane]      = pv_l;
@@ -568,6 +614,10 @@ __global__ void k_o29n_prep_batch(
         bc.ph       = ph;
         bc.ph2      = ph2;
         bc.pat_tot  = pat_tot;
+#ifdef O29P_MODE
+        bc.dt_ph = dt_ph;
+        for (int f = 0; f < 5; ++f) bc.pat_sc[f] = pat_sc_arr[f];
+#endif
         bc.ps[0] = ps0; bc.ps[1] = ps1; bc.ps[2] = ps2; bc.ps[3] = ps3; bc.ps[4] = ps4;
         bc.q24_sum[0] = qs0; bc.q24_sum[1] = qs1; bc.q24_sum[2] = qs2; bc.q24_sum[3] = qs3;
         bc.q24_max[0] = qm0; bc.q24_max[1] = qm1; bc.q24_max[2] = qm2; bc.q24_max[3] = qm3;
@@ -2473,8 +2523,13 @@ __global__ void k_o29n_pw1_pw2_bwd_bf16(
     __shared__ float  s_b1[PW_H];
     __shared__ bf16_t s_w2t[PW_H * C]; // transpose of pw2_w[C, PW_H] -> [PW_H, C]
     __shared__ bf16_t s_w1t[C * PW_H]; // transpose of pw1_w[PW_H, C] -> [C, PW_H]
-    __shared__ bf16_t s_u[32 * C];
-    __shared__ bf16_t s_dy[32 * C];
+    __shared__ union {
+        struct {
+            bf16_t u[32 * C];
+            bf16_t dy[32 * C];
+        } in;
+        float du_f32[32 * C]; // Exact 6,144 B reuse (0 extra LDS!) for FP32 half_wg reduction!
+    } s_io;
     __shared__ bf16_t s_h16[2][32 * 16];
     __shared__ bf16_t s_dhp16[2][32 * 16];
 
@@ -2537,8 +2592,8 @@ __global__ void k_o29n_pw1_pw2_bwd_bf16(
         if (half_wg == 0) {
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
-                *reinterpret_cast<bf16x8*>(&s_u[lrow * C + ck * 16 + khalf])  = uv[ck];
-                *reinterpret_cast<bf16x8*>(&s_dy[lrow * C + ck * 16 + khalf]) = yv[ck];
+                *reinterpret_cast<bf16x8*>(&s_io.in.u[lrow * C + ck * 16 + khalf])  = uv[ck];
+                *reinterpret_cast<bf16x8*>(&s_io.in.dy[lrow * C + ck * 16 + khalf]) = yv[ck];
             }
         }
         f32x8 duv[CK] = {{0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}};
@@ -2573,13 +2628,13 @@ __global__ void k_o29n_pw1_pw2_bwd_bf16(
 
             __syncthreads();
             if (stg == 0 && tid < 96) {
-                for (int k = 0; k < 16; ++k) b2_acc += (float)s_dy[(b2_k0 + k) * C + b2_c];
+                for (int k = 0; k < 16; ++k) b2_acc += (float)s_io.in.dy[(b2_k0 + k) * C + b2_c];
             }
             #pragma unroll
             for (int k = 0; k < 8; ++k) b1_acc[stg] += (float)s_dhp16[half_wg][(b1_k0 + k) * 16 + b1_c];
 
             const bf16_t* A_lds = (w2 == 0) ? s_h16[half_wg] : s_dhp16[half_wg];
-            const bf16_t* B_lds = (w2 == 0) ? s_dy           : s_u;
+            const bf16_t* B_lds = (w2 == 0) ? s_io.in.dy     : s_io.in.u;
             #pragma unroll 1
             for (int sub = 0; sub < 2; ++sub) {
                 int k_base = sub * 16;
@@ -2599,20 +2654,19 @@ __global__ void k_o29n_pw1_pw2_bwd_bf16(
         if (half_wg == 1) {
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
-                bf16x8 h;
+                float* dst_f = &s_io.du_f32[lrow * C + ck * 16 + khalf];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) h[i] = (bf16_t)duv[ck][i];
-                *reinterpret_cast<bf16x8*>(&s_u[lrow * C + ck * 16 + khalf]) = h;
+                for (int i = 0; i < 8; ++i) dst_f[i] = duv[ck][i];
             }
         }
         __syncthreads();
         if (half_wg == 0) {
             #pragma unroll
             for (int ck = 0; ck < CK; ++ck) {
-                bf16x8 h = *reinterpret_cast<const bf16x8*>(&s_u[lrow * C + ck * 16 + khalf]);
+                const float* src_f = &s_io.du_f32[lrow * C + ck * 16 + khalf];
                 bf16x8 ov;
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) ov[i] = (bf16_t)(duv[ck][i] + (float)h[i]);
+                for (int i = 0; i < 8; ++i) ov[i] = (bf16_t)(duv[ck][i] + src_f[i]);
                 *reinterpret_cast<bf16x8*>(d_du + (size_t)row * C + ck * 16 + khalf) = ov;
             }
         }
@@ -3141,6 +3195,29 @@ __global__ void k_o29n_stem_pat_glob_bwd(
         for (int i = 16; i < 18; ++i) dpv[i] = dps[3];
         for (int i = 18; i < 22; ++i) dpv[i] = dps[4];
 
+#ifdef O29P_MODE
+        float d_sc_fam[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int inst = 0; inst < 22; ++inst) {
+            int fam = (inst < 8) ? 0 : ((inst < 12) ? 1 : ((inst < 16) ? 2 : ((inst < 18) ? 3 : 4)));
+            d_sc_fam[fam] += dpv[inst] * bc.pv_raw[inst];
+            int8_t sgn = bc.pat_sgn[inst];
+            if (sgn == 0) continue;
+            float d_raw = dpv[inst] * bc.pat_sc[fam] * (float)sgn;
+            int base_off = (fam == 0) ? K_LAYOUT.desc[P_PAT_C24].offset
+                         : ((fam == 1) ? K_LAYOUT.desc[P_PAT_EDGE].offset
+                         : ((fam == 2) ? K_LAYOUT.desc[P_PAT_ROW2].offset
+                         : ((fam == 3) ? K_LAYOUT.desc[P_PAT_D8].offset
+                                       : K_LAYOUT.desc[P_PAT_D7].offset)));
+            atomicAdd(&G[base_off + bc.pat_idx[inst]], d_raw);
+            if (fam == 0)      atomicAdd(&G[K_LAYOUT.desc[P_PAT_C24_DELTA].offset + bc.pat_idx[inst]], d_raw * bc.dt_ph);
+            else if (fam == 4) atomicAdd(&G[K_LAYOUT.desc[P_PAT_D7_DELTA].offset  + bc.pat_idx[inst]], d_raw * bc.dt_ph);
+        }
+        const int off_pf = K_LAYOUT.desc[P_PAT_FILM].offset;
+        for (int f = 0; f < 5; ++f) {
+            atomicAdd(&G[off_pf + f],     d_sc_fam[f] * ph);
+            atomicAdd(&G[off_pf + 5 + f], d_sc_fam[f] * ph2);
+        }
+#else
         for (int inst = 0; inst < 22; ++inst) {
             int8_t sgn = bc.pat_sgn[inst];
             if (sgn == 0) continue;
@@ -3152,6 +3229,7 @@ __global__ void k_o29n_stem_pat_glob_bwd(
                                        : K_LAYOUT.desc[P_PAT_D7].offset)));
             atomicAdd(&G[base_off + bc.pat_idx[inst]], dpv[inst] * (float)sgn);
         }
+#endif
     }
 }
 
@@ -3160,7 +3238,7 @@ __global__ void k_o29n_stem_pat_glob_bwd(
 // ============================================================================
 inline void init_o29n_device_constants() {
     DevTensorMeta h_tm[N_TENSORS];
-    DevLsqNf4Meta h_lm[10];
+    DevLsqNf4Meta h_lm[N_LSQ_MATS];
     int lsq_idx = 0;
     for (int i = 0; i < N_TENSORS; ++i) {
         const auto& d = K_LAYOUT.desc[i];
@@ -3484,8 +3562,8 @@ struct O29NDeviceWorkspace {
                            d_stem_pre_buf, (const ActT*)d_pl16, M,
                            d_G + K_LAYOUT.desc[P_STEM_W].offset);
 
-        // 6. Post-Backward LSQ-NF4 STE Transform (masks |wn|<=1 & populates pw{1,2}_nf4_scale grads!)
-        hipLaunchKernelGGL(k_o29n_lsq_nf4_ste_bwd, dim3(10), dim3(256), 0, stream,
+        // 6. Post-Backward LSQ-NF4 STE Transform (masks |wn|<=1 & populates *_nf4_scale grads!)
+        hipLaunchKernelGGL(k_o29n_lsq_nf4_ste_bwd, dim3(N_LSQ_MATS), dim3(256), 0, stream,
                            d_W, d_G, do_qat);
     }
 

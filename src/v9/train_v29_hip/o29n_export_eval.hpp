@@ -84,8 +84,31 @@ inline void compute_nf4_opt_scale_rows(const float* w, int R, int K, float* out_
     }
 }
 
-// Initialize blocks[0..4].{pw1_nf4_scale, pw2_nf4_scale} from 4-step alternating MSE s*
-// Matches `Aoi64V30Mixed.init_lsq_nf4_scales()` 1:1!
+// Compute exact 24-step binary-search P95(|w|) NF4 scale for sparse heavy-tailed pattern deltas (#714)
+inline void compute_nf4_p95_scale_rows(const float* w, int R, int K, float* out_s) {
+    const float target = std::ceil(0.95f * (float)K);
+    for (int r = 0; r < R; ++r) {
+        const float* row = w + (size_t)r * (size_t)K;
+        float amax = 1e-7f;
+        for (int k = 0; k < K; ++k) {
+            float a = std::fabs(row[k]);
+            if (a > amax) amax = a;
+        }
+        float lo = 0.0f, hi = amax;
+        for (int it = 0; it < 24; ++it) {
+            float mid = 0.5f * (lo + hi);
+            int cnt = 0;
+            for (int k = 0; k < K; ++k) {
+                if (std::fabs(row[k]) <= mid) ++cnt;
+            }
+            if ((float)cnt >= target) hi = mid;
+            else                      lo = mid;
+        }
+        out_s[r] = std::max(hi, 1e-7f);
+    }
+}
+
+// Initialize blocks[0..4].{pw1_nf4_scale, pw2_nf4_scale} (4-step MSE s*) + pat_{c24,d7}_delta (P95!)
 inline void init_lsq_nf4_scales_host(float* params_fp32, int n_opt_steps = 4) {
     for (int b = 0; b < 5; ++b) {
         const auto& d_pw1 = K_LAYOUT.desc[blk_pid(b, 5)];
@@ -98,6 +121,19 @@ inline void init_lsq_nf4_scales_host(float* params_fp32, int n_opt_steps = 4) {
         compute_nf4_opt_scale_rows(params_fp32 + d_pw2.offset, d_pw2.d0, d_pw2.d1,
                                    params_fp32 + d_sc2.offset, n_opt_steps);
     }
+#ifdef O29P_MODE
+    {
+        const auto& d_c24 = K_LAYOUT.desc[P_PAT_C24_DELTA];
+        const auto& s_c24 = K_LAYOUT.desc[P_PAT_C24_DELTA_SC];
+        compute_nf4_p95_scale_rows(params_fp32 + d_c24.offset, d_c24.d0, d_c24.d1,
+                                   params_fp32 + s_c24.offset);
+
+        const auto& d_d7 = K_LAYOUT.desc[P_PAT_D7_DELTA];
+        const auto& s_d7 = K_LAYOUT.desc[P_PAT_D7_DELTA_SC];
+        compute_nf4_p95_scale_rows(params_fp32 + d_d7.offset, d_d7.d0, d_d7.d1,
+                                   params_fp32 + s_d7.offset);
+    }
+#endif
 }
 
 // ============================================================================
@@ -130,6 +166,32 @@ inline void quantize_rows_int8(
             if (qf < -127.0f) qf = -127.0f;
             if (qf >  127.0f) qf =  127.0f;
             qrow[k] = (int8_t)((int)qf);
+        }
+    }
+}
+
+inline void quantize_dw_orbit_int8(
+    const float* src,
+    int          n_rows,
+    int          n_cols,
+    int8_t*      dst_q,
+    uint16_t*    dst_sc
+) {
+    for (int col = 0; col < n_cols; ++col) {
+        float amax = 1e-6f;
+        for (int r = 0; r < n_rows; ++r) {
+            float a = std::fabs(src[(size_t)r * (size_t)n_cols + (size_t)col]);
+            if (a > amax) amax = a;
+        }
+        uint16_t sc_u16 = othello_v9::v28_f32_to_fp16_host(amax / 127.0f);
+        float sc = std::max(othello_v9::v28_fp16_to_f32_host(sc_u16), 1e-7f);
+        dst_sc[col] = sc_u16;
+        for (int r = 0; r < n_rows; ++r) {
+            size_t idx = (size_t)r * (size_t)n_cols + (size_t)col;
+            float qf = round_even_f32(src[idx] / sc);
+            if (qf < -127.0f) qf = -127.0f;
+            if (qf >  127.0f) qf =  127.0f;
+            dst_q[idx] = (int8_t)((int)qf);
         }
     }
 }
@@ -196,7 +258,11 @@ inline bool export_o29n_bin(
     std::vector<uint8_t>* out_blob = nullptr,
     bool                  use_stored_lsq_scales = true
 ) {
+#ifdef O29P_MODE
+    using L = othello_v9::Aoi64V29PLayout;
+#else
     using L = othello_v9::Aoi64V29NLayout;
+#endif
     std::vector<uint8_t> blob((size_t)L::TOTAL_BYTES, 0u);
 
     // 1. Pack 64 B Header
@@ -241,6 +307,11 @@ inline bool export_o29n_bin(
                                        reinterpret_cast<int8_t*>(blob.data() + w_cur), sc_ptr + sc_cur);
             w_cur  += n_rows * row_len;
             sc_cur += n_rows;
+        } else if (d.quant == QuantKind::Q8_DW_ORBIT) {
+            detail::quantize_dw_orbit_int8(src, d.d0, d.d1,
+                                           reinterpret_cast<int8_t*>(blob.data() + w_cur), sc_ptr + sc_cur);
+            w_cur  += d.numel;
+            sc_cur += d.d1;
         } else {
             assert(d.quant == QuantKind::Q8_1D);
             detail::quantize_rows_int8(src, 1, d.numel,
@@ -251,12 +322,17 @@ inline bool export_o29n_bin(
         if (align8_post) w_cur = othello_v9::v28_align8(w_cur);
     };
 
-    // Exact `get_o29b_entries` order (matching Aoi64V29NLayout 1:1!)
+    // Exact canonical order (matching Aoi64V29NLayout / Aoi64V29PLayout 1:1!)
     emit_tensor(P_PAT_C24,    false, false);
     emit_tensor(P_PAT_EDGE,   false, false);
     emit_tensor(P_PAT_ROW2,   false, false);
     emit_tensor(P_PAT_D8,     false, false);
     emit_tensor(P_PAT_D7,     false, false);
+#ifdef O29P_MODE
+    emit_tensor(P_PAT_C24_DELTA, false, false);
+    emit_tensor(P_PAT_D7_DELTA,  false, false);
+    emit_tensor(P_PAT_FILM,      false, false);
+#endif
     emit_tensor(P_STEM_W,     true,  false);
     emit_tensor(P_STEM_PAT_G, false, false);
     emit_tensor(P_STEM_POS_B, false, false);
@@ -309,9 +385,13 @@ inline bool export_o29n_bin(
     emit_tensor(P_F0_HI,       false, false);
 
     // Strip aux_eg_* and aux_qw_* automatically (+0 B deployed!)
+#ifdef O29P_MODE
+    const bool valid_blob = othello_v9::validate_v29p_blob(blob.data(), blob.size());
+#else
+    const bool valid_blob = othello_v9::validate_v29n_blob(blob.data(), blob.size());
+#endif
     if (sc_cur != L::N_SCALES || w_cur != L::RAW_BYTES ||
-        othello_v9::v28_align16(w_cur) != L::TOTAL_BYTES ||
-        !othello_v9::validate_v29n_blob(blob.data(), blob.size())) {
+        othello_v9::v28_align16(w_cur) != L::TOTAL_BYTES || !valid_blob) {
         std::fprintf(stderr, "[export_o29n_bin] ERROR: layout mismatch sc=%d/%d raw=%d/%d\n",
                      sc_cur, L::N_SCALES, w_cur, L::RAW_BYTES);
         return false;
@@ -675,7 +755,15 @@ inline void score_val800_preds(
     m.t1_800   = 100.0 * (double)t1_ok / (double)N;
 }
 
-// Evaluate an exported `O29N` 63,888 B blob strictly on 1T CPU using `cpu_eval_dual_v29n`
+inline void cpu_eval_active_blob(const uint8_t* blob, uint64_t P, uint64_t O, float& v, float& w, float* p) {
+#ifdef O29P_MODE
+    othello_v9::cpu_eval_dual_v29p(blob, P, O, v, w, p);
+#else
+    othello_v9::cpu_eval_dual_v29n(blob, P, O, v, w, p);
+#endif
+}
+
+// Evaluate an exported `O29N`/`O29P` blob strictly on 1T CPU using `cpu_eval_dual_v29{n,p}`
 inline O29NEvalMetrics eval_exported_o29n_cpu(
     const uint8_t*     blob,
     const ValBoardSet& va18,
@@ -687,7 +775,7 @@ inline O29NEvalMetrics eval_exported_o29n_cpu(
         size_t N = ds.size();
         pv.resize(N); wl.resize(N); pol.resize(N * 64ULL);
         for (size_t i = 0; i < N; ++i) {
-            othello_v9::cpu_eval_dual_v29n(blob, ds.P[i], ds.O[i], pv[i], wl[i], pol.data() + i * 64ULL);
+            cpu_eval_active_blob(blob, ds.P[i], ds.O[i], pv[i], wl[i], pol.data() + i * 64ULL);
         }
     };
 
@@ -706,8 +794,8 @@ inline O29NEvalMetrics eval_exported_o29n_cpu(
     static constexpr uint64_t INIT_BLACK_BB = (1ULL << 28) | (1ULL << 35);
     static constexpr uint64_t INIT_WHITE_BB = (1ULL << 27) | (1ULL << 36);
     float vb = 0.0f, wb = 0.0f, vw = 0.0f, ww = 0.0f;
-    othello_v9::cpu_eval_dual_v29n(blob, INIT_BLACK_BB, INIT_WHITE_BB, vb, wb, nullptr);
-    othello_v9::cpu_eval_dual_v29n(blob, INIT_WHITE_BB, INIT_BLACK_BB, vw, ww, nullptr);
+    cpu_eval_active_blob(blob, INIT_BLACK_BB, INIT_WHITE_BB, vb, wb, nullptr);
+    cpu_eval_active_blob(blob, INIT_WHITE_BB, INIT_BLACK_BB, vw, ww, nullptr);
     m.init_cv_b = (double)vb;
     m.init_cv_w = (double)vw;
     return m;
@@ -745,12 +833,12 @@ inline bool check_d4_equivariance_o29n_blob(
     int nb = std::min<int>(n_boards, (int)va18.size());
     for (int i = 0; i < nb; ++i) {
         float v0 = 0.0f, w0 = 0.0f, p0[64];
-        othello_v9::cpu_eval_dual_v29n(blob, va18.P[(size_t)i], va18.O[(size_t)i], v0, w0, p0);
+        cpu_eval_active_blob(blob, va18.P[(size_t)i], va18.O[(size_t)i], v0, w0, p0);
         for (int sym = 1; sym < 8; ++sym) {
             uint64_t Ps = apply_d4_bb(va18.P[(size_t)i], sym);
             uint64_t Os = apply_d4_bb(va18.O[(size_t)i], sym);
             float vs = 0.0f, ws = 0.0f, ps[64];
-            othello_v9::cpu_eval_dual_v29n(blob, Ps, Os, vs, ws, ps);
+            cpu_eval_active_blob(blob, Ps, Os, vs, ws, ps);
             out_dv = std::max(out_dv, std::fabs(v0 - vs));
             out_dw = std::max(out_dw, std::fabs(w0 - ws));
             for (int sq = 0; sq < 64; ++sq) {
@@ -788,14 +876,32 @@ namespace detail {
 
 // Compute exact 12-dim [ps[5], eg7[7]] from exported `O29N` blob's quantized INT8 pattern tables
 inline void compute_eg12_from_blob(const uint8_t* blob, uint64_t P, uint64_t O, double eg12[12]) {
+#ifdef O29P_MODE
+    using L = othello_v9::Aoi64V29PLayout;
+#else
     using L = othello_v9::Aoi64V29NLayout;
+#endif
     const uint16_t* sc_u16 = reinterpret_cast<const uint16_t*>(blob + L::OFF_SCALES);
     const int8_t*   wb     = reinterpret_cast<const int8_t*>(blob);
 
+    int empties = 64 - othello_v9::swar_v25_detail::popcnt64(P | O);
     static constexpr int FAM_OFF[5] = {L::OFF_PAT_C24, L::OFF_PAT_EDGE, L::OFF_PAT_ROW2, L::OFF_PAT_D8, L::OFF_PAT_D7};
     static constexpr int FAM_SC[5]  = {L::SC_PAT_C24,  L::SC_PAT_EDGE,  L::SC_PAT_ROW2,  L::SC_PAT_D8,  L::SC_PAT_D7};
     float fsc[5];
     for (int f = 0; f < 5; ++f) fsc[f] = othello_v9::v28_fp16_to_f32_host(sc_u16[FAM_SC[f]]);
+#ifdef O29P_MODE
+    const float phase  = (float)empties * (1.0f / 60.0f);
+    const float phase2 = phase * phase;
+    const float dt_ph  = std::max(0.0f, std::min(1.0f, ((float)empties - 14.0f) * (1.0f / 34.0f))) - 0.5f;
+    const float sc_c24d = othello_v9::v28_fp16_to_f32_host(sc_u16[L::SC_PAT_C24_DELTA]);
+    const float sc_d7d  = othello_v9::v28_fp16_to_f32_host(sc_u16[L::SC_PAT_D7_DELTA]);
+    const float sc_pf   = othello_v9::v28_fp16_to_f32_host(sc_u16[L::SC_PAT_FILM]);
+    float pat_film_mul[5];
+    for (int f = 0; f < 5; ++f) {
+        pat_film_mul[f] = 1.0f + phase * ((float)wb[L::OFF_PAT_FILM + f] * sc_pf)
+                               + phase2 * ((float)wb[L::OFF_PAT_FILM + 5 + f] * sc_pf);
+    }
+#endif
 
     double ps[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     for (int inst = 0; inst < 22; ++inst) {
@@ -811,7 +917,13 @@ inline void compute_eg12_from_blob(const uint8_t* blob, uint64_t P, uint64_t O, 
                                 : ((fam < 4) ? othello_v9::canon_pal_swap_8_packed(pk)
                                              : othello_v9::canon_pal_swap_7_packed(pk));
         if (cp.sign != 0) {
-            ps[fam] += (double)((float)wb[FAM_OFF[fam] + cp.idx] * fsc[fam] * (float)cp.sign);
+            float v = (float)wb[FAM_OFF[fam] + cp.idx] * fsc[fam] * (float)cp.sign;
+#ifdef O29P_MODE
+            if (fam == 0)      v += dt_ph * othello_v9::v29_unpack_nf4_elem(blob + L::OFF_PAT_C24_DELTA, cp.idx) * sc_c24d * (float)cp.sign;
+            else if (fam == 4) v += dt_ph * othello_v9::v29_unpack_nf4_elem(blob + L::OFF_PAT_D7_DELTA,  cp.idx) * sc_d7d  * (float)cp.sign;
+            v *= pat_film_mul[fam];
+#endif
+            ps[fam] += (double)v;
         }
     }
 
@@ -822,7 +934,6 @@ inline void compute_eg12_from_blob(const uint8_t* blob, uint64_t P, uint64_t O, 
     uint64_t front_o  = othello_v4::frontier_discs(O, empty);
     uint64_t stable_p = othello_v4::edge_stable_discs(P);
     uint64_t stable_o = othello_v4::edge_stable_discs(O);
-    int empties = 64 - othello_v9::swar_v25_detail::popcnt64(P | O);
     constexpr uint64_t CORNER_MASK = 0x8100000000000081ULL;
 
     for (int f = 0; f < 5; ++f) eg12[f] = ps[f];

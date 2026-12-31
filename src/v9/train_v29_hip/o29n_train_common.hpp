@@ -69,27 +69,42 @@ static constexpr float NF4_LUT_F16[16] = {
 };
 
 enum class OptGroup : uint8_t {
-    MP2S  = 0,  // stem_w, blocks[0..5].{pw1_w, pw2_w} (13 matrices)
-    OTH   = 1,  // all other weights/biases/aux_eg/aux_qw
-    PAT   = 2,  // pat_c24, pat_edge, pat_row2, pat_d8, pat_d7 (5 tables)
-    F0    = 3,  // f0_lo, f0_hi (frozen at ep >= qat_start!)
-    SCALE = 4,  // blocks[0..4].{pw1_nf4_scale, pw2_nf4_scale} (10 LSQ-NF4 scale vectors, wd=0, lr*0.02!)
+    MP2S      = 0,  // stem_w, blocks[0..5].{pw1_w, pw2_w} (13 matrices)
+    OTH       = 1,  // all other weights/biases/aux_eg/aux_qw
+    PAT       = 2,  // pat_c24, pat_edge, pat_row2, pat_d8, pat_d7, pat_film
+    F0        = 3,  // f0_lo, f0_hi (frozen at ep >= qat_start!)
+    SCALE     = 4,  // blocks[0..4].{pw1,pw2}_nf4_scale + pat_{c24,d7}_delta_nf4_scale (wd=0, lr*0.02!)
+    PAT_DELTA = 5,  // pat_c24_delta, pat_d7_delta (dedicated --pat-delta-wd!)
 };
 
 enum class QuantKind : uint8_t {
-    Q8_ROW   = 0,  // 2D [R, K] or 3D [D0, D1, K] per-row symmetric INT8 STE (1 FP16 scale per row)
-    Q8_1D    = 1,  // 1D [L] per-tensor symmetric INT8 STE (1 FP16 scale)
-    LSQ_NF4  = 2,  // 2D [R, K] per-row learnable LSQ-NF4 STE (paired with pw{1,2}_nf4_scale)
-    FP32_ONLY = 3, // Never quantized & stripped at .bin export (scales, aux_eg, aux_qw)
+    Q8_ROW      = 0, // 2D [R, K] or 3D [D0, D1, K] per-row symmetric INT8 STE (1 FP16 scale per row)
+    Q8_1D       = 1, // 1D or per-tensor symmetric INT8 STE (1 FP16 scale for whole tensor)
+    LSQ_NF4     = 2, // 2D [R, K] per-row learnable LSQ-NF4 STE (paired with *_nf4_scale)
+    FP32_ONLY   = 3, // Never quantized & stripped at .bin export (scales, aux_eg, aux_qw)
+    Q8_DW_ORBIT = 4, // 2D [C, 3] D4-exact 3-orbit per-column INT8 STE (3 FP16 scales)
 };
 
-// Exact canonical tensor order matching PyTorch `Aoi64V30Mixed.named_parameters()` 1:1!
+#ifdef O29P_MODE
+static constexpr int N_LSQ_MATS = 12; // 10 block PW1/PW2 + pat_c24_delta + pat_d7_delta
+#else
+static constexpr int N_LSQ_MATS = 10; // 10 block PW1/PW2
+#endif
+
+// Exact canonical tensor order matching PyTorch `named_parameters()` 1:1!
 enum O29NParamId : int {
     P_PAT_C24 = 0,
     P_PAT_EDGE,
     P_PAT_ROW2,
     P_PAT_D8,
     P_PAT_D7,
+#ifdef O29P_MODE
+    P_PAT_C24_DELTA,
+    P_PAT_D7_DELTA,
+    P_PAT_C24_DELTA_SC,
+    P_PAT_D7_DELTA_SC,
+    P_PAT_FILM,
+#endif
 
     P_STEM_W,
     P_STEM_PAT_G,
@@ -148,10 +163,14 @@ enum O29NParamId : int {
     P_AUX_QW_FC2_W,
     P_AUX_QW_FC2_B,
 
-    N_TENSORS // == 117
+    N_TENSORS // == 117 (O29N) or 122 (O29P)
 };
 
+#ifdef O29P_MODE
+static_assert(N_TENSORS == 122, "O29P exact tensor count must be 122");
+#else
 static_assert(N_TENSORS == 117, "O29N exact tensor count must be 117");
+#endif
 
 struct O29NTensorDesc {
     int         id;
@@ -181,23 +200,39 @@ struct O29NParamLayout {
             desc[id] = {id, nm, nd, d0, d1, d2, n, off, og, qk, psc};
             off += n;
         };
+#ifdef O29P_MODE
+        constexpr QuantKind Q_PP  = QuantKind::Q8_1D;
+        constexpr QuantKind Q_POS = QuantKind::Q8_1D;
+        constexpr QuantKind Q_DW  = QuantKind::Q8_DW_ORBIT;
+#else
+        constexpr QuantKind Q_PP  = QuantKind::Q8_ROW;
+        constexpr QuantKind Q_POS = QuantKind::Q8_ROW;
+        constexpr QuantKind Q_DW  = QuantKind::Q8_ROW;
+#endif
         add(P_PAT_C24,    "pat_c24",    2, 1, PAT_C24_LEN,  1, OptGroup::PAT,  QuantKind::Q8_ROW);
         add(P_PAT_EDGE,   "pat_edge",   2, 1, PAT_EDGE_LEN, 1, OptGroup::PAT,  QuantKind::Q8_ROW);
         add(P_PAT_ROW2,   "pat_row2",   2, 1, PAT_ROW2_LEN, 1, OptGroup::PAT,  QuantKind::Q8_ROW);
         add(P_PAT_D8,     "pat_d8",     2, 1, PAT_D8_LEN,   1, OptGroup::PAT,  QuantKind::Q8_ROW);
         add(P_PAT_D7,     "pat_d7",     2, 1, PAT_D7_LEN,   1, OptGroup::PAT,  QuantKind::Q8_ROW);
+#ifdef O29P_MODE
+        add(P_PAT_C24_DELTA,    "pat_c24_delta",           2, 1, PAT_C24_LEN, 1, OptGroup::PAT_DELTA, QuantKind::LSQ_NF4, P_PAT_C24_DELTA_SC);
+        add(P_PAT_D7_DELTA,     "pat_d7_delta",            2, 1, PAT_D7_LEN,  1, OptGroup::PAT_DELTA, QuantKind::LSQ_NF4, P_PAT_D7_DELTA_SC);
+        add(P_PAT_C24_DELTA_SC, "pat_c24_delta_nf4_scale", 1, 1, 1,           1, OptGroup::SCALE,     QuantKind::FP32_ONLY);
+        add(P_PAT_D7_DELTA_SC,  "pat_d7_delta_nf4_scale",  1, 1, 1,           1, OptGroup::SCALE,     QuantKind::FP32_ONLY);
+        add(P_PAT_FILM,         "pat_film",                2, 2, PAT_FAMS,    1, OptGroup::PAT,       QuantKind::Q8_1D);
+#endif
 
-        add(P_STEM_W,     "stem_w",     2, C, C_IN,   1, OptGroup::MP2S, QuantKind::Q8_ROW);
+        add(P_STEM_W,     "stem_w",     2, C, C_IN,   1, OptGroup::MP2S, Q_PP);
         add(P_STEM_PAT_G, "stem_pat_g", 1, C, 1,      1, OptGroup::OTH,  QuantKind::Q8_1D);
-        add(P_STEM_POS_B, "stem_pos_b", 2, ORBITS, C, 1, OptGroup::OTH,  QuantKind::Q8_ROW);
+        add(P_STEM_POS_B, "stem_pos_b", 2, ORBITS, C, 1, OptGroup::OTH,  Q_POS);
         add(P_STEM_PH_W,  "stem_ph_w",  2, 2, C,      1, OptGroup::OTH,  QuantKind::Q8_ROW);
         add(P_STEM_Q_G,   "stem_q_g",   2, 2, C,      1, OptGroup::OTH,  QuantKind::Q8_ROW);
-        add(P_GLOB_W,     "glob_w",     2, G_CTX, 32, 1, OptGroup::OTH,  QuantKind::Q8_ROW);
+        add(P_GLOB_W,     "glob_w",     2, G_CTX, 32, 1, OptGroup::OTH,  Q_PP);
 
-        add(P_TICK_RMS_G, "tick_rms_g", 2, N_TICKS, C, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_TICK_G,     "tick_g",     2, N_TICKS, C, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_TICK_B,     "tick_b",     2, N_TICKS, C, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_MID_POS_B,  "mid_pos_b",  3, 2, ORBITS, C,  OptGroup::OTH, QuantKind::Q8_ROW);
+        add(P_TICK_RMS_G, "tick_rms_g", 2, N_TICKS, C, 1, OptGroup::OTH, Q_PP);
+        add(P_TICK_G,     "tick_g",     2, N_TICKS, C, 1, OptGroup::OTH, Q_PP);
+        add(P_TICK_B,     "tick_b",     2, N_TICKS, C, 1, OptGroup::OTH, Q_PP);
+        add(P_MID_POS_B,  "mid_pos_b",  3, 2, ORBITS, C,  OptGroup::OTH, Q_POS);
 
         constexpr const char* B_NM[6][11] = {
             {"blocks.0.dw_w","blocks.0.ax_w","blocks.0.dw_b","blocks.0.ph_w","blocks.0.film_g","blocks.0.pw1_w","blocks.0.pw1_b","blocks.0.pw2_w","blocks.0.pw2_b","blocks.0.pw1_nf4_scale","blocks.0.pw2_nf4_scale"},
@@ -209,11 +244,11 @@ struct O29NParamLayout {
         };
         for (int b = 0; b < 6; ++b) {
             bool is_nf4 = (b < 5);
-            add(blk_pid(b, 0), B_NM[b][0], 2, C, 3,    1, OptGroup::OTH,  QuantKind::Q8_ROW);
-            add(blk_pid(b, 1), B_NM[b][1], 2, 3, C,    1, OptGroup::OTH,  QuantKind::Q8_ROW);
+            add(blk_pid(b, 0), B_NM[b][0], 2, C, 3,    1, OptGroup::OTH,  Q_DW);
+            add(blk_pid(b, 1), B_NM[b][1], 2, 3, C,    1, OptGroup::OTH,  Q_PP);
             add(blk_pid(b, 2), B_NM[b][2], 1, C, 1,    1, OptGroup::OTH,  QuantKind::Q8_1D);
-            add(blk_pid(b, 3), B_NM[b][3], 2, 2, C,    1, OptGroup::OTH,  QuantKind::Q8_ROW);
-            add(blk_pid(b, 4), B_NM[b][4], 2, 2, C,    1, OptGroup::OTH,  QuantKind::Q8_ROW);
+            add(blk_pid(b, 3), B_NM[b][3], 2, 2, C,    1, OptGroup::OTH,  Q_PP);
+            add(blk_pid(b, 4), B_NM[b][4], 2, 2, C,    1, OptGroup::OTH,  Q_PP);
             add(blk_pid(b, 5), B_NM[b][5], 2, PW_H, C, 1, OptGroup::MP2S, is_nf4 ? QuantKind::LSQ_NF4 : QuantKind::Q8_ROW, is_nf4 ? blk_pid(b, 9) : -1);
             add(blk_pid(b, 6), B_NM[b][6], 1, PW_H, 1, 1, OptGroup::OTH,  QuantKind::Q8_1D);
             add(blk_pid(b, 7), B_NM[b][7], 2, C, PW_H, 1, OptGroup::MP2S, is_nf4 ? QuantKind::LSQ_NF4 : QuantKind::Q8_ROW, is_nf4 ? blk_pid(b, 10) : -1);
@@ -227,27 +262,27 @@ struct O29NParamLayout {
         constexpr const char* SE1_NM[6] = {"se_w1.0","se_w1.1","se_w1.2","se_w1.3","se_w1.4","se_w1.5"};
         constexpr const char* SE2_NM[6] = {"se_w2.0","se_w2.1","se_w2.2","se_w2.3","se_w2.4","se_w2.5"};
         for (int s = 0; s < N_SE; ++s) add(P_SE0_W1 + s, SE1_NM[s], 2, SE_R, SE_IN, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        for (int s = 0; s < N_SE; ++s) add(P_SE0_W2 + s, SE2_NM[s], 2, C,    SE_R,  1, OptGroup::OTH, QuantKind::Q8_ROW);
+        for (int s = 0; s < N_SE; ++s) add(P_SE0_W2 + s, SE2_NM[s], 2, C,    SE_R,  1, OptGroup::OTH, Q_POS);
 
         add(P_FINAL_RMS_G, "final_rms_g", 1, C, 1, 1, OptGroup::OTH, QuantKind::Q8_1D);
 
-        add(P_POL_W1,      "pol_w1",      2, POL_H, C, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_POL_POS_B1,  "pol_pos_b1",  3, 2, ORBITS, POL_H, OptGroup::OTH, QuantKind::Q8_ROW);
+        add(P_POL_W1,      "pol_w1",      2, POL_H, C, 1, OptGroup::OTH, Q_PP);
+        add(P_POL_POS_B1,  "pol_pos_b1",  3, 2, ORBITS, POL_H, OptGroup::OTH, Q_POS);
         add(P_POL_PH_W1,   "pol_ph_w1",   2, 2, POL_H, 1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_POL_FILM_G1, "pol_film_g1", 2, 2, POL_H, 1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_POL_XM_W1,   "pol_xm_w1",   2, 2, C,     1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_POL_CTX_W2,  "pol_ctx_w2",  2, POL_H, 8, 1, OptGroup::OTH, QuantKind::Q8_ROW);
-        add(P_POL_W2,      "pol_w2",      2, POL_PB, POL_H, 1, OptGroup::OTH, QuantKind::Q8_ROW);
+        add(P_POL_CTX_W2,  "pol_ctx_w2",  2, POL_H, 8, 1, OptGroup::OTH, Q_PP);
+        add(P_POL_W2,      "pol_w2",      2, POL_PB, POL_H, 1, OptGroup::OTH, Q_PP);
         add(P_POL_B2,      "pol_b2",      1, POL_PB, 1, 1, OptGroup::OTH, QuantKind::Q8_1D);
 
-        add(P_VAL_SKIP,    "val_skip",    2, N_PB, PAT_FAMS, 1, OptGroup::OTH, QuantKind::Q8_ROW);
+        add(P_VAL_SKIP,    "val_skip",    2, N_PB, PAT_FAMS, 1, OptGroup::OTH, Q_POS);
         add(P_VAL_W1,      "val_w1",      2, VAL_H, VAL_IN,  1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_VAL_B1,      "val_b1",      1, VAL_H, 1,       1, OptGroup::OTH, QuantKind::Q8_1D);
         add(P_VAL_FILM_G,  "val_film_g",  2, 2, VAL_H,       1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_VAL_PH_B,    "val_ph_b",    2, 2, VAL_H,       1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_VAL_W2,      "val_w2",      2, N_PB, VAL_H,    1, OptGroup::OTH, QuantKind::Q8_ROW);
         add(P_VAL_B2,      "val_b2",      1, N_PB, 1,        1, OptGroup::OTH, QuantKind::Q8_1D);
-        add(P_WIN_W2,      "win_w2",      2, N_PB, VAL_H,    1, OptGroup::OTH, QuantKind::Q8_ROW);
+        add(P_WIN_W2,      "win_w2",      2, N_PB, VAL_H,    1, OptGroup::OTH, Q_PP);
         add(P_WIN_B2,      "win_b2",      1, N_PB, 1,        1, OptGroup::OTH, QuantKind::Q8_1D);
 
         add(P_F0_LO,       "f0_lo",       1, F0_DIM, 1, 1, OptGroup::F0,  QuantKind::Q8_1D);
@@ -266,7 +301,11 @@ struct O29NParamLayout {
 
 static constexpr O29NParamLayout K_LAYOUT{};
 static constexpr int TOTAL_PARAM_FLOATS = K_LAYOUT.total_floats;
+#ifdef O29P_MODE
+static_assert(TOTAL_PARAM_FLOATS == 89494, "O29P total FP32 floats must equal 89,494 (87,114 deployed + 722 NF4 scales + 24 aux_eg + 1,634 aux_qw)");
+#else
 static_assert(TOTAL_PARAM_FLOATS == 85642, "O29N total FP32 floats must equal 85,642 (83,264 deployed + 720 NF4 scales + 24 aux_eg + 1,634 aux_qw)");
+#endif
 
 // Per-sample flag bits in O29NBatch::flags[b]
 static constexpr uint8_t BF_IS_D10_SQ   = 1u << 0;
@@ -325,6 +364,7 @@ struct O29NOptimConfig {
     float f0_lr_mult      = 0.20f;
     float oth_wd          = 2.0e-4f;
     float pat_wd          = 4.0e-3f;
+    float pat_delta_wd    = 4.0e-3f;
     float f0_wd           = 1.0e-3f;
     float adam_beta1      = 0.90f;
     float adam_beta2      = 0.98f;
