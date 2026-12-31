@@ -1,12 +1,15 @@
 # Aoi-64 — 62.39 KiB LSQ-NF4 / INT8 CU-LDS Othello Engine (100% Native RDNA4 HIP Training & Inference)
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![Unofficial World Record (sub-64 KiB)](https://img.shields.io/badge/Unofficial%20World%20Record-sub--64%20KiB%20Othello-gold.svg)](#verified-equal-clock-scoreboards)
 
 ![Aoi-64 vs Mars v4 256-Game Official Scorecard](assets/aoi64_v45_scorecard_pulsar.png)
 
 **Aoi-64 (`O29n_v32a` / `O29n_v26_hip`)** is a **100% native AMD RDNA4 C++/HIP** Othello engine & standalone trainer whose entire **`83,264`-parameter**, 6-block spatial+SE neural network and 5-family pattern tables fit inside **`63,888 B` (`62.391 KiB`, `B0..B4` `LSQ-NF4` + `B5` `INT8`)** of on-chip Compute Unit Local Data Share (CU-LDS; `64,912 B <= 65,331 B` including its on-chip synthesized `1,024 B` NF4 Pair-LUT) — **`2,205×` smaller** than Egaroucid 8.0.0's `137.6 MiB` evaluation weights (`96.8 MiB` NNUE) and **`600×` smaller** than Egaroucid 7.8.2's `36.47 MiB` `eval.egev2` table — with **0 VGPR spills, 0 SGPR spills, 0 scratch bytes across all 70 hot RDNA4 kernels, exact 8-way D4 equivariance, and 0 illegal moves**.
 
-### Headline Milestones (Strict `<= 1.00×` Equal Wall-Clock, `-nobook`, `0` Illegal Moves)
+### Headline Milestones — Unofficial World Record (sub-64 KiB, Strict `<= 1.00×` Equal Wall-Clock, `-nobook`, `0` Illegal Moves)
+
+> **Unofficial World Record (sub-64 KiB):** Across our Gate 67 & Gate 70 runs (`64.50%` vs `16T Egaroucid 7.8.2 L20`, `50.50%` vs `4T Egaroucid 8.0.0 L20`, `48.50%` paired / `46.75%` `n=200` vs `16T Egaroucid 8.0.0 L20`, and `42.19%` pure-neural `0%-Solv`), these are the highest published sub-64 KiB equal-clock Othello results we've found — open an issue or PR if you have a verified higher run! (All `95%` Wilson CIs, full match JSONs, and hardware disclosures are included below.)
 
 - **Gate 70 — New Aoi-64 Project Highs on `16T Egaroucid 8.0.0 L20` & Pure Neural `0%-Solv` with `O29n_v32a` (`62.39 KiB`, 100% Native C++/HIP trained on `V43` `85.6K` pure `8.0.0` Soft-Q, `SQ800 T1R = 1.906`):**
   - **vs 16-Thread AVX-512 Egaroucid 8.0.0 L20 Paired (`n=100`):** **`48.50%` (`37W - 23D - 40L`, `-10.4 Elo`, 95% Wilson CI `[38.94%, 58.17%]`, `-1.02 ± 0.44 d`)** at **`95.8%`** clock — new Aoi-64 `16T 8.0.0` peak (`+2.50% / +0.76 d` over Gate 67; `1.64M/s` open, `30.39M/s` mid, `46.6%` CacheHit).
