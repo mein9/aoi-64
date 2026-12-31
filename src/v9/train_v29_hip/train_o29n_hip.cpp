@@ -117,7 +117,8 @@ static O29NEvalMetrics evaluate_gpu_ema(
     const ValBoardSet&   va500,
     const ValBoardSet*   va800,
     const ValBoardSet&   open_anc,
-    int                  do_qat
+    int                  do_qat,
+    const ValBoardSet*   va_sq800 = nullptr
 ) {
     O29NEvalMetrics m{};
     std::vector<float> pv, wl, pol;
@@ -127,6 +128,10 @@ static O29NEvalMetrics evaluate_gpu_ema(
     if (!va500.empty()) {
         eval_valset_gpu(ws, hb, db, va500, do_qat, pv, wl, pol);
         score_val500_preds(va500, pol.data(), m);
+    }
+    if (va_sq800 && !va_sq800->empty()) {
+        eval_valset_gpu(ws, hb, db, *va_sq800, do_qat, pv, wl, pol);
+        score_val_sq800_preds(*va_sq800, pol.data(), m);
     }
     if (va800 && !va800->empty()) {
         eval_valset_gpu(ws, hb, db, *va800, do_qat, pv, wl, pol);
@@ -257,8 +262,10 @@ int main(int argc, char** argv) {
     std::string grad_check_path;
     std::string corpus_path  = std::string(DEFAULT_REPO) + "/results/v9_p2/v19_train_v41.v6train";
     std::string sq_csv       = default_sq_csv();
+    std::string sq800_csv;
     std::string val_d18_path = std::string(DEFAULT_REPO) + "/data/val_d18.bin";
     std::string val500_path  = std::string(DEFAULT_REPO) + "/results/v9_p2/val500_softq.bin";
+    std::string val_sq800_path;
     std::string val800_path  = std::string(DEFAULT_REPO) + "/results/v9_p2/val_d20_800.bin";
     std::string warm_start_path;
     std::string out_bin_path;
@@ -279,9 +286,10 @@ int main(int argc, char** argv) {
     uint64_t seed      = 777ULL;
     float end_downw    = 0.80f;
     float mid_upw      = 1.35f;
-    float pol_qat_mult = 0.0f;
-    float sel_v800_w   = 0.0f;
-    float tol_rel      = 1.5e-2f; // default BF16 tol; tightened to 1e-3 in FP32!
+    float pol_qat_mult   = 0.0f;
+    float sel_v800_w     = 0.0f;
+    float softq_800_frac = 0.0f;
+    float tol_rel        = 1.5e-2f; // default BF16 tol; tightened to 1e-3 in FP32!
     bool  tol_set      = false;
 
     O29NLossConfig  lcfg{};
@@ -300,11 +308,14 @@ int main(int argc, char** argv) {
         else if (a == "--bench-steps")    bench_steps     = next_i();
         else if (a == "--from-scratch")   from_scratch    = true;
         else if (a == "--warm-start" || a == "--init-pt") warm_start_path = next_s();
-        else if (a == "--corpus")         corpus_path     = next_s();
-        else if (a == "--softq-corpora")  sq_csv          = next_s();
-        else if (a == "--val-d18")        val_d18_path    = next_s();
-        else if (a == "--val-500")        val500_path     = next_s();
-        else if (a == "--val-800")        val800_path     = next_s();
+        else if (a == "--corpus")            corpus_path     = next_s();
+        else if (a == "--softq-corpora")     sq_csv          = next_s();
+        else if (a == "--softq-800-corpora") sq800_csv       = next_s();
+        else if (a == "--softq-800-frac")    softq_800_frac  = next_f();
+        else if (a == "--val-d18")           val_d18_path    = next_s();
+        else if (a == "--val-500")           val500_path     = next_s();
+        else if (a == "--val-sq-800")        val_sq800_path  = next_s();
+        else if (a == "--val-800")           val800_path     = next_s();
         else if (a == "--export-bin" || a == "--out-bin") out_bin_path = next_s();
         else if (a == "--out-pt")         out_pt_path     = next_s();
         else if (a == "--save-preqat-pt") preqat_pt_path  = next_s();
@@ -341,7 +352,10 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: train_o29n_hip [--grad-check <golden.bin> [--fp32]] [--bench-steps N]\n"
                         "                      [--from-scratch | --warm-start <in.o29pt>]\n"
-                        "                      [--corpus <v6train>] [--epochs 76] [--qat-start 56]\n"
+                        "                      [--corpus <v6train>] [--softq-corpora <csv>]\n"
+                        "                      [--softq-800-corpora <csv>] [--softq-800-frac 0.0]\n"
+                        "                      [--val-sq-800 <val500_800_softq.bin>] [--stop-at-preqat]\n"
+                        "                      [--epochs 76] [--qat-start 56] [--pat-delta-wd 4e-3]\n"
                         "                      [--export-bin <out.bin>] [--out-pt <out.o29pt>]\n");
             return 0;
         }
@@ -356,22 +370,33 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     V6TrainCorpus tr;
     if (!tr.open(corpus_path, max_rows, end_downw, mid_upw)) return 1;
-    SoftQCorpus sq;
+    SoftQCorpus sq, sq800;
     sq.open_csv(sq_csv);
-    ValBoardSet va18, va500, va800;
-    bool has_va18  = load_val_d18(val_d18_path, va18);
-    bool has_va500 = load_val500_softq(val500_path, va500);
-    bool has_va800 = load_val_d20_800(val800_path, va800);
+    if (!sq800_csv.empty()) sq800.open_csv(sq800_csv);
+    ValBoardSet va18, va500, va_sq800, va800;
+    bool has_va18     = load_val_d18(val_d18_path, va18);
+    bool has_va500    = load_val500_softq(val500_path, va500);
+    bool has_va_sq800 = !val_sq800_path.empty() && load_val500_softq(val_sq800_path, va_sq800);
+    bool has_va800    = load_val_d20_800(val800_path, va800);
     ValBoardSet open_anc = build_open_anchor_18();
-    const bool use_anc = (lcfg.open_anchor_w > 0.0f);
-    const int  B_anc   = use_anc ? (int)open_anc.size() : 0;
-    const int  B_sq_ef = (sq.size() > 0 && lcfg.w_sq > 0.0f) ? bs_sq : 0;
+    const bool use_anc     = (lcfg.open_anchor_w > 0.0f);
+    const int  B_anc       = use_anc ? (int)open_anc.size() : 0;
+    const bool has_sq_base = (sq.size() > 0);
+    const bool has_sq_800  = (sq800.size() > 0 && softq_800_frac > 0.0f);
+    const int  B_sq_ef     = ((has_sq_base || has_sq_800) && lcfg.w_sq > 0.0f) ? bs_sq : 0;
+    int        B_sq_800    = 0;
+    if (B_sq_ef > 0 && has_sq_800) {
+        B_sq_800 = has_sq_base
+                 ? std::clamp((int)std::lround((double)B_sq_ef * (double)softq_800_frac), 0, B_sq_ef)
+                 : B_sq_ef;
+    }
     const int  B_tot   = bs + B_sq_ef + B_anc;
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[O29N-HIP] Loaded N=%zu + SoftQ=%zu (%zu shards) + OpenAnc=%zu | val18=%zu val500=%zu val800=%zu in %.2fs\n",
-                tr.size(), sq.size(), sq.num_shards(), open_anc.size(),
-                has_va18 ? va18.size() : 0, has_va500 ? va500.size() : 0, has_va800 ? va800.size() : 0, load_s);
+    std::printf("[%s] Loaded N=%zu + SoftQ=%zu (%zu sh) + SoftQ800=%zu (%zu sh, %d/%d/step) + OpenAnc=%zu | val18=%zu val500=%zu val_sq800=%zu val800=%zu in %.2fs\n",
+                ARCH_TAG, tr.size(), sq.size(), sq.num_shards(), sq800.size(), sq800.num_shards(), B_sq_800, B_sq_ef, open_anc.size(),
+                has_va18 ? va18.size() : 0, has_va500 ? va500.size() : 0,
+                has_va_sq800 ? va_sq800.size() : 0, has_va800 ? va800.size() : 0, load_s);
 
     // Allocate GPU workspace, optimizer, and double-buffered prefetcher
     O29NDeviceWorkspace ws;
@@ -420,7 +445,7 @@ int main(int argc, char** argv) {
         int n_run = std::min(bench_steps, prefetch.steps_per_epoch());
         // Warmup 3 steps
         for (int s = 0; s < std::min(3, n_run); ++s) {
-            prefetch.enqueue_step(s & 1, s, tr, &sq, B_sq_ef, &open_anc, use_anc);
+            prefetch.enqueue_step(s & 1, s, tr, &sq, B_sq_ef, &open_anc, use_anc, &sq800, B_sq_800);
             const auto& dbv = prefetch.await_slot(s & 1, nullptr);
             ws.forward_backward(dbv, lcfg, /*do_qat=*/1, nullptr);
             prefetch.mark_done(s & 1, nullptr);
@@ -429,14 +454,14 @@ int main(int argc, char** argv) {
         O29N_HIP_CHK(hipDeviceSynchronize());
 
         auto tb0 = std::chrono::steady_clock::now();
-        prefetch.enqueue_step(0, 0, tr, &sq, B_sq_ef, &open_anc, use_anc);
+        prefetch.enqueue_step(0, 0, tr, &sq, B_sq_ef, &open_anc, use_anc, &sq800, B_sq_800);
         for (int s = 0; s < n_run; ++s) {
             int cur = s & 1, nxt = (s + 1) & 1;
             const auto& dbv = prefetch.await_slot(cur, nullptr);
             ws.forward_backward(dbv, lcfg, /*do_qat=*/1, nullptr);
             prefetch.mark_done(cur, nullptr);
             opt.step(ws, ocfg, sched, s, /*do_qat=*/1, /*freeze_f0=*/0, is_warm_start, nullptr);
-            if (s + 1 < n_run) prefetch.enqueue_step(nxt, s + 1, tr, &sq, B_sq_ef, &open_anc, use_anc);
+            if (s + 1 < n_run) prefetch.enqueue_step(nxt, s + 1, tr, &sq, B_sq_ef, &open_anc, use_anc, &sq800, B_sq_800);
         }
         O29N_HIP_CHK(hipDeviceSynchronize());
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
@@ -470,11 +495,12 @@ int main(int argc, char** argv) {
             if (stop_at_preqat) {
                 if (has_va18) {
                     O29NEvalMetrics ev = evaluate_gpu_ema(ws, eval_hb, eval_db, va18, va500,
-                                                          has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/0);
+                                                          has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/0,
+                                                          has_va_sq800 ? &va_sq800 : nullptr);
                     double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count() / 60.0;
                     float cur_lr = ocfg.lr * sched.lam_adam(std::max(0, gstep - 1));
-                    std::printf("  [O29N-HIP Pre-QAT Eval] ep=%2d (%.2fm, lr=%.2e)\n", ep - 1, mins, cur_lr);
-                    ev.print_line("O29N-HIP");
+                    std::printf("  [%s Pre-QAT Eval] ep=%2d (%.2fm, lr=%.2e)\n", ARCH_TAG, ep - 1, mins, cur_lr);
+                    ev.print_line(ARCH_TAG);
                     std::fflush(stdout);
                 }
                 if (!out_pt_path.empty() && out_pt_path != preqat_pt_path) {
@@ -502,7 +528,7 @@ int main(int argc, char** argv) {
 
         prefetch.begin_epoch(tr.size(), bs);
         const int n_steps = prefetch.steps_per_epoch();
-        if (n_steps > 0) prefetch.enqueue_step(0, 0, tr, &sq, B_sq_ef, &open_anc, use_anc);
+        if (n_steps > 0) prefetch.enqueue_step(0, 0, tr, &sq, B_sq_ef, &open_anc, use_anc, &sq800, B_sq_800);
 
         for (int s = 0; s < n_steps; ++s) {
             int cur = s & 1, nxt = (s + 1) & 1;
@@ -510,7 +536,7 @@ int main(int argc, char** argv) {
             ws.forward_backward(dbv, ep_lcfg, do_qat, nullptr);
             prefetch.mark_done(cur, nullptr);
             opt.step(ws, ocfg, sched, gstep, do_qat, freeze_f0, is_warm_start, nullptr);
-            if (s + 1 < n_steps) prefetch.enqueue_step(nxt, s + 1, tr, &sq, B_sq_ef, &open_anc, use_anc);
+            if (s + 1 < n_steps) prefetch.enqueue_step(nxt, s + 1, tr, &sq, B_sq_ef, &open_anc, use_anc, &sq800, B_sq_800);
             gstep += 1;
         }
         O29N_HIP_CHK(hipDeviceSynchronize());
@@ -525,7 +551,8 @@ int main(int argc, char** argv) {
                                     || (ep >= qat_start && (ep % std::max(1, eval_every) == 0)));
         if (do_eval) {
             O29NEvalMetrics ev = evaluate_gpu_ema(ws, eval_hb, eval_db, va18, va500,
-                                                  has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/do_qat);
+                                                  has_va800 ? &va800 : nullptr, open_anc, /*do_qat=*/do_qat,
+                                                  has_va_sq800 ? &va_sq800 : nullptr);
             double sel = ev.comp;
             if (ev.has_v800 && sel_v800_w > 0.0f) {
                 double v8_term = ev.rmse800 - 0.030 * (ev.win800 - 87.5) - 0.010 * (ev.t1_800 - 50.0);

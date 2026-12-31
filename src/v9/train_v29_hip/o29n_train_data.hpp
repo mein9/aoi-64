@@ -611,10 +611,16 @@ public:
         int                  B_sq,
         const ValBoardSet*   open_anc,
         bool                 include_anc,
-        FastRng64&           rng
+        FastRng64&           rng,
+        const SoftQCorpus*   sq800_corpus = nullptr,
+        int                  B_sq_800     = 0
     ) {
         int B_anc = (include_anc && open_anc && !open_anc->empty()) ? (int)open_anc->size() : 0;
-        int actual_B_sq = (sq_corpus && sq_corpus->size() > 0) ? B_sq : 0;
+        int actual_B_sq_800  = (sq800_corpus && sq800_corpus->size() > 0 && B_sq_800 > 0)
+                             ? std::min(B_sq_800, std::max(0, B_sq)) : 0;
+        int actual_B_sq_base = (sq_corpus && sq_corpus->size() > 0)
+                             ? std::max(0, B_sq - actual_B_sq_800) : 0;
+        int actual_B_sq      = actual_B_sq_base + actual_B_sq_800;
         assert(B_main + actual_B_sq + B_anc <= max_B_);
         view_ = offs_.bind(buf_, B_main, actual_B_sq, B_anc);
 
@@ -639,11 +645,8 @@ public:
             }
         }
 
-        // 2) Soft-Q records [B_main .. B_main + actual_B_sq - 1]
-        const size_t n_sq = sq_corpus ? sq_corpus->size() : 0;
-        for (int j = 0; j < actual_B_sq; ++j) {
-            int dst = B_main + j;
-            const SoftQDiskRec& r = sq_corpus->rec((size_t)rng.uniform_u64(n_sq));
+        // 2) Soft-Q records [B_main .. B_main + actual_B_sq - 1] (base V38 + optional upweighted 8.0.0 L20)
+        auto pack_sq_rec = [&](int dst, const SoftQDiskRec& r) {
             view_.P[dst]       = r.P;
             view_.O[dst]       = r.O;
             view_.sym[dst]     = rng.next_sym8();
@@ -662,6 +665,14 @@ public:
             for (int sq = 0; sq < 64; ++sq) {
                 qs[sq] = (float)r.q[sq];
             }
+        };
+        const size_t n_sq = sq_corpus ? sq_corpus->size() : 0;
+        for (int j = 0; j < actual_B_sq_base; ++j) {
+            pack_sq_rec(B_main + j, sq_corpus->rec((size_t)rng.uniform_u64(n_sq)));
+        }
+        const size_t n_sq800 = sq800_corpus ? sq800_corpus->size() : 0;
+        for (int j = 0; j < actual_B_sq_800; ++j) {
+            pack_sq_rec(B_main + actual_B_sq_base + j, sq800_corpus->rec((size_t)rng.uniform_u64(n_sq800)));
         }
 
         // 3) Opening exact-draw anchor [B_main + actual_B_sq .. B_tot - 1]
@@ -808,7 +819,9 @@ public:
         const SoftQCorpus*   sq_corpus,
         int                  B_sq,
         const ValBoardSet*   open_anc,
-        bool                 include_anc
+        bool                 include_anc,
+        const SoftQCorpus*   sq800_corpus = nullptr,
+        int                  B_sq_800     = 0
     ) {
         assert(slot == 0 || slot == 1);
         assert(step >= 0 && step < steps_per_epoch_);
@@ -821,7 +834,7 @@ public:
             slot_copy_in_flight_[slot] = false;
         }
         const uint32_t* idx = perm_.data() + (size_t)step * (size_t)B_main_;
-        host_[slot].fill(main_corpus, idx, B_main_, sq_corpus, B_sq, open_anc, include_anc, rng_);
+        host_[slot].fill(main_corpus, idx, B_main_, sq_corpus, B_sq, open_anc, include_anc, rng_, sq800_corpus, B_sq_800);
         (void)dev_[slot].copy_from_host_async(host_[slot], copy_stream_);
         (void)hipEventRecord(ready_[slot], copy_stream_);
         slot_copy_in_flight_[slot] = true;

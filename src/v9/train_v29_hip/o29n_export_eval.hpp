@@ -511,6 +511,13 @@ struct O29NEvalMetrics {
     // Composite selection metric
     double comp     = 0.0;
 
+    // val500_800_l20_softq (optional TRUE 8.0.0 L20 Soft-Q ruler)
+    bool   has_sq800  = false;
+    double sq800_t1r  = 0.0;
+    double sq800_exp  = 0.0;
+    double sq800_opt  = 0.0;
+    double sq800_kl13 = 0.0;
+
     // val_d20_800 (2,000 recs, optional)
     bool   has_v800 = false;
     double rmse800  = 0.0;
@@ -530,6 +537,10 @@ struct O29NEvalMetrics {
             prefix, mid_r, la_r, mae23, cl27_mae, cl27_sgn, mae_s22, sv_s22,
             win23, bce23, ce23, t1, t1_23, opt, t1r, exp_reg, kl13
         );
+        if (has_sq800) {
+            std::printf(" | SQ800: Opt=%.1f%% T1R=%.3f Exp=%.3f KL1.3=%.3f",
+                        sq800_opt, sq800_t1r, sq800_exp, sq800_kl13);
+        }
         if (has_v800) {
             std::printf(" | V800=%.3f/%.3f/%.1f%%/%.1f%%", rmse800, mae800, win800, t1_800);
         }
@@ -648,19 +659,24 @@ inline void score_val_d18_preds(
     m.t1       = 100.0 * (double)t1_all_ok / std::max<size_t>(1, N);
 }
 
-// Compute exact `val500_softq` metrics + composite `comp` from pre-evaluated policy logits
-inline void score_val500_preds(
-    const ValBoardSet& va500,
+// Compute exact Soft-Q regret/opt/KL1.3 metrics on any 84B SOFTQ_STRUCT validation set
+namespace detail {
+
+inline void score_softq_val_set(
+    const ValBoardSet& va_sq,
     const float*       pol,
-    O29NEvalMetrics&   m
+    double&            out_t1r,
+    double&            out_opt,
+    double&            out_exp,
+    double&            out_kl13
 ) {
-    const size_t N = va500.size();
+    const size_t N = va_sq.size();
     double t1r_s = 0.0, opt_s = 0.0, exp_s = 0.0, kl13_s = 0.0;
 
     for (size_t i = 0; i < N; ++i) {
-        uint64_t leg = othello_v9::swar_v25_detail::legal_moves(va500.P[i], va500.O[i]);
+        uint64_t leg = othello_v9::swar_v25_detail::legal_moves(va_sq.P[i], va_sq.O[i]);
         const float* pl = pol + i * 64ULL;
-        const float* qv = va500.q_all.data() + i * 64ULL;
+        const float* qv = va_sq.q_all.data() + i * 64ULL;
 
         bool q_valid[64];
         double q_max = -1e9;
@@ -716,11 +732,32 @@ inline void score_val500_preds(
         kl13_s += board_kl;
     }
 
-    m.t1r     = t1r_s  / std::max<size_t>(1, N);
-    m.opt     = opt_s  / std::max<size_t>(1, N);
-    m.exp_reg = exp_s  / std::max<size_t>(1, N);
-    m.kl13    = kl13_s / std::max<size_t>(1, N);
-    m.comp    = 0.40 * m.mid_r + 0.30 * m.la_r + 0.25 * m.cl27_mae + 0.18 * m.exp_reg + 1.20 * m.bce23;
+    out_t1r  = t1r_s  / std::max<size_t>(1, N);
+    out_opt  = opt_s  / std::max<size_t>(1, N);
+    out_exp  = exp_s  / std::max<size_t>(1, N);
+    out_kl13 = kl13_s / std::max<size_t>(1, N);
+}
+
+} // namespace detail
+
+// Compute exact `val500_softq` metrics + composite `comp` from pre-evaluated policy logits
+inline void score_val500_preds(
+    const ValBoardSet& va500,
+    const float*       pol,
+    O29NEvalMetrics&   m
+) {
+    detail::score_softq_val_set(va500, pol, m.t1r, m.opt, m.exp_reg, m.kl13);
+    m.comp = 0.40 * m.mid_r + 0.30 * m.la_r + 0.25 * m.cl27_mae + 0.18 * m.exp_reg + 1.20 * m.bce23;
+}
+
+// Compute exact TRUE 8.0.0 L20 Soft-Q ruler (`val500_800_l20_softq.bin`) metrics
+inline void score_val_sq800_preds(
+    const ValBoardSet& va_sq800,
+    const float*       pol,
+    O29NEvalMetrics&   m
+) {
+    detail::score_softq_val_set(va_sq800, pol, m.sq800_t1r, m.sq800_opt, m.sq800_exp, m.sq800_kl13);
+    m.has_sq800 = true;
 }
 
 // Compute exact `val_d20_800` metrics from pre-evaluated predictions
